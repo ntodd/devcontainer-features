@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Unit tests for where src/orca/orca-serve.sh keeps Orca's state: the
-# profile (~/.config/orca), the credential directory (~/.orca) and the runtime
-# install, in the feature's volume when one is mounted, else in HOME. A rebuild
+# profile (~/.config/orca), the credential directory (~/.orca), the runtime
+# install and the worktrees Orca makes (~/orca/workspaces), in the feature's
+# volume when one is mounted, else in HOME. A rebuild
 # here is HOME wiped with the volume kept, which is what recreating a container
 # whose HOME isn't a volume does. Against a fake runtime, a stubbed
 # orca-install.sh and a stubbed mountpoint. Linux only, like the script:
@@ -27,6 +28,8 @@ unset ORCA_RUNTIME_ROOT ORCA_USER_DATA_PATH
 USER_NAME=$(id -un)
 VOL="$ORCA_STATE_VOLUME"
 PRIV="$VOL/$USER_NAME"
+# Where Orca puts worktrees unless a host override says otherwise.
+WS="$HOME/orca/workspaces"
 ARGS="$W/apprun.args"
 SEEN="$W/apprun.env"
 INSTALLS="$W/install.log"
@@ -128,8 +131,12 @@ check "volume: the runtime is installed there" '[ -x "$PRIV/runtime/current/AppR
 check "volume: HOME's paths link to it" \
   'links_to "$HOME/.config/orca" "$PRIV/config" && links_to "$HOME/.orca" "$PRIV/data" && links_to "$HOME/.local/share/orca-runtime" "$PRIV/runtime"'
 check "volume: a fresh profile pairs" '! started_with --supervise'
+check "volume: Orca's worktree directory is there, private, linked from HOME" \
+  'links_to "$WS" "$PRIV/workspaces" && [ "$(mode "$PRIV/workspaces")" = 700 ]'
 key=$(cat "$PRIV/config/orca-e2ee-keypair.json")
 seal=$(cat "$PRIV/data/orcad-secret-store-x.json")
+# A worktree Orca made, through HOME's path as Orca names it.
+mkdir -p "$WS/repo/task" && echo wip >"$WS/repo/task/file"
 
 # 2. A rebuild once a device has paired: same keypair, same credential key, a
 #    supervised start, and no second download. What the old runtime left in the
@@ -146,6 +153,8 @@ check "rebuild: the runtime isn't downloaded again" '[ "$(downloads)" = 0 ]'
 check "rebuild: HOME's paths link to the volume again" \
   'links_to "$HOME/.config/orca" "$PRIV/config" && links_to "$HOME/.orca" "$PRIV/data" && links_to "$HOME/.local/share/orca-runtime" "$PRIV/runtime"'
 check "rebuild: clears the old runtime's lock files" '[ ! -e "$PRIV/config/orcad.lock" ] && [ ! -e "$PRIV/config/SingletonLock" ]'
+check "rebuild: worktrees are still at the path Orca knows them by" \
+  'links_to "$WS" "$PRIV/workspaces" && [ "$(cat "$WS/repo/task/file")" = wip ]'
 
 # 3. Pairing another client still works, and the offer's device is recorded
 #    in the volume, where the watcher looks for it.
@@ -164,6 +173,8 @@ chmod 700 "$HOME/.config/orca" "$HOME/.orca"
 echo old-key >"$HOME/.config/orca/orca-e2ee-keypair.json"
 echo '[{"deviceId": "old", "lastSeenAt": 1792611797280}]' >"$HOME/.config/orca/orca-devices.json"
 echo old-seal >"$HOME/.orca/orcad-secret-store-x.json"
+mkdir -p "$WS/repo/task" "$HOME/orca/other"
+echo old-wip >"$WS/repo/task/file"
 cp "$W/AppRun" "$HOME/.local/share/orca-runtime/1.0.0/AppRun"
 ln -s 1.0.0 "$HOME/.local/share/orca-runtime/current"
 run
@@ -175,6 +186,10 @@ check "move: HOME keeps links, not copies" \
   'links_to "$HOME/.config/orca" "$PRIV/config" && links_to "$HOME/.orca" "$PRIV/data" && links_to "$HOME/.local/share/orca-runtime" "$PRIV/runtime"'
 check "move: nothing left half-moved" '! ls -d "$HOME"/.config/orca.* "$HOME"/.orca.* "$PRIV"/*.partial >/dev/null 2>&1'
 check "move: says so" 'grep -q "moved $HOME/.config/orca" "$W/out"'
+check "move: worktrees are in the volume, linked from HOME" \
+  '[ "$(cat "$PRIV/workspaces/repo/task/file")" = old-wip ] && links_to "$WS" "$PRIV/workspaces"'
+check "move: only the worktree directory moves, not the rest of ~/orca" \
+  '[ -d "$HOME/orca/other" ] && [ ! -L "$HOME/orca" ] && [ ! -e "$PRIV/workspaces/other" ]'
 check "move: keeps it private" '[ "$(mode "$PRIV/config")" = 700 ] && [ "$(mode "$PRIV/data")" = 700 ]'
 
 # 5. HOME has a profile and so does the volume (a start that couldn't use the
@@ -217,6 +232,7 @@ check "no volume: starts" '[ "$(rc)" = 0 ] && [ -s "$ARGS" ]'
 check "no volume: state is in HOME, as directories" \
   '[ -d "$HOME/.config/orca" ] && [ ! -L "$HOME/.config/orca" ] && [ ! -L "$HOME/.orca" ] && [ -x "$HOME/.local/share/orca-runtime/current/AppRun" ]'
 check "no volume: Orca isn't pointed anywhere else" '[ -z "$(cat "$SEEN")" ]'
+check "no volume: the worktree directory isn't linked" '[ ! -L "$WS" ]'
 check "no volume: one line about it" '[ "$(grep -c "rebuild" "$W/out")" = 1 ]'
 check "no volume: nothing written to the mount point" '[ -z "$(ls -A "$VOL")" ]'
 
@@ -229,6 +245,7 @@ rm -rf "$VOL" "$ARGS"
 FAKE_MOUNT=none run
 check "volume gone: starts, from HOME" \
   '[ "$(rc)" = 0 ] && [ -s "$ARGS" ] && [ -d "$HOME/.config/orca" ] && [ ! -L "$HOME/.config/orca" ] && [ ! -L "$HOME/.orca" ]'
+check "volume gone: the worktree directory's link goes too" '[ ! -L "$WS" ]'
 
 # 8. A volume this user can't write: HOME, one line, and a start.
 fresh
@@ -265,6 +282,7 @@ fresh
 ORCA_STATE_VOLUME='' run
 check "disabled: state in HOME" '[ "$(rc)" = 0 ] && [ -d "$HOME/.config/orca" ] && [ ! -L "$HOME/.config/orca" ]'
 check "disabled: says nothing about it" '! grep -q "rebuild" "$W/out"'
+check "disabled: the worktree directory isn't linked" '[ ! -L "$WS" ]'
 
 # 11. Nothing serving: what's left running from the volume's runtime or the
 #     orcad it deployed into the profile is an orphan, and goes.
