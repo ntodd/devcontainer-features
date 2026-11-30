@@ -3,7 +3,8 @@
 # `devcontainer features test` can't build. A feature's `init`, `mounts` and
 # `postStartCommand` reach a compose service only through the override file the
 # devcontainer CLI generates, and the orca runtime can't recover without init.
-# Then rebuilds it, and checks a paired client still connects.
+# Then rebuilds it, and checks a paired client still connects and the worktree
+# Orca made is still there.
 #
 # Uses the CLI version Foreman pins. Needs Docker and Node.
 #
@@ -102,6 +103,23 @@ check "a client pairs" 'within 120 connected'
 within 60 supervised && within 120 connected
 check "the client registers a repo" 'within 60 "add_repo && has_repo"'
 
+# A worktree Orca makes, with uncommitted work in it. Orca puts it in
+# ~/orca/workspaces, which the feature links into its volume; Orca resolves the
+# link, so it lists the worktree at its path there.
+GIT_REPO=/workspaces/repo
+WT=/var/lib/orca-feature/vscode/workspaces/repo/task
+add_git_repo() { app "HOME=$CLIENT orca repo add --environment self --path $GIT_REPO" >/dev/null 2>&1; }
+has_git_repo() { app "HOME=$CLIENT orca repo list --environment self" 2>/dev/null | grep -q "$GIT_REPO\$"; }
+make_worktree() {
+  app "HOME=$CLIENT orca worktree create --environment self --repo path:$GIT_REPO --name $1 --no-parent --setup skip" >/dev/null 2>&1
+}
+lists_worktree() { app "HOME=$CLIENT orca worktree list --environment self --json" 2>/dev/null | grep -q "\"path\": *\"$1\""; }
+app "git init -q -b main $GIT_REPO && git -C $GIT_REPO -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init"
+check "the client registers a git repo" 'within 60 "add_git_repo; has_git_repo"'
+make_worktree task
+check "Orca makes a worktree in the feature's volume" 'lists_worktree "$WT" && app "[ -d $WT ]"'
+app "echo wip >$WT/uncommitted"
+
 machine_id=$(app 'cat /etc/machine-id')
 keypair=$(app 'sha256sum ~/.config/orca/orca-e2ee-keypair.json')
 sealing=$(app 'ls ~/.orca/orcad-secret-store-*.json')
@@ -130,6 +148,11 @@ check "the runtime isn't downloaded again" \
   '[ "$(app "stat -c %i $RR/\$(readlink $RR/current)")" = "$install" ] && ! grep -q "orca-install: downloading" "$W/up2.log"'
 check "the client connects without pairing again" 'within 120 connected'
 check "its repo is still registered" 'has_repo'
+check "the worktree is still there, uncommitted work and all" 'app "grep -qx wip $WT/uncommitted"'
+check "Orca still lists it" 'within 60 "lists_worktree $WT"'
+check "git doesn't take it for a stale worktree" '! app "git -C $GIT_REPO worktree list --porcelain" | grep -q prunable'
+make_worktree after
+check "a worktree made after the rebuild goes in the volume too" 'lists_worktree "${WT%/*}/after"'
 check "orca-serve --pair still makes an offer" \
   'app "orca-serve --pair desktop" 2>/dev/null | grep -q "^{\"value\":\"orca://pair?code="'
 

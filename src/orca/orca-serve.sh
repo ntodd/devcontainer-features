@@ -50,16 +50,19 @@ if [ -z "$PAIRING_ADDRESS" ]; then
   echo "orca-serve: no pairing address (pairingAddress option, ORCA_PAIRING_ADDRESS or TS_HOSTNAME); advertising 127.0.0.1" >&2
 fi
 # Orca's state: its profile (~/.config/orca: the E2EE keypair, paired devices,
-# repos, sessions), its credential directory (~/.orca) and the runtime install.
-# The feature mounts a volume per environment at /var/lib/orca-feature, and
-# place_state (below) keeps all three in a directory of it private to this
-# user, with links to it at those paths, so a rebuild keeps them whatever the
-# repo does with HOME. Without a usable volume they stay in HOME, as Orca has
-# them. ORCA_STATE_VOLUME moves the volume; empty keeps everything in HOME.
+# repos, sessions), its credential directory (~/.orca), the runtime install,
+# and the worktrees it makes (~/orca/workspaces, its default worktree
+# directory). The feature mounts a volume per environment at
+# /var/lib/orca-feature, and place_state (below) keeps all four in a directory
+# of it private to this user, with links to it at those paths, so a rebuild
+# keeps them whatever the repo does with HOME. Without a usable volume they
+# stay in HOME, as Orca has them. ORCA_STATE_VOLUME moves the volume; empty
+# keeps everything in HOME.
 STATE_VOLUME=${ORCA_STATE_VOLUME-/var/lib/orca-feature}
 HOME_CFG="$HOME/.config/orca"
 HOME_DATA="$HOME/.orca"
 HOME_RUNTIME="$HOME/.local/share/orca-runtime"
+HOME_WORKSPACES="$HOME/orca/workspaces"
 # Set by hand, or inherited from the orca-serve that started the runtime this
 # runs under (one of its terminals, or a pairing watcher): used as they are.
 OWN_CFG=${ORCA_USER_DATA_PATH:-}
@@ -176,7 +179,7 @@ place_state() {
   if [ -n "$why" ]; then
     echo "orca-serve: keeping Orca's state in $HOME, which a rebuild discards: $why" >&2
     # Links an earlier start made into the volume, which can't be used now.
-    for path in "$HOME_CFG" "$HOME_DATA" "$HOME_RUNTIME"; do
+    for path in "$HOME_CFG" "$HOME_DATA" "$HOME_RUNTIME" "$HOME_WORKSPACES"; do
       [ -L "$path" ] || continue
       case $(readlink "$path") in
         "$STATE_VOLUME"/* | "${PRIVATE:-/nonexistent}"/*) rm -f "$path" ;;
@@ -192,6 +195,13 @@ place_state() {
     export ORCA_USER_DATA_PATH="$CFG"
   fi
   into_volume "$HOME_DATA" "$PRIVATE/data" keep
+  # Orca has no environment variable for its worktree directory. A host with
+  # no override of its own uses ~/orca/workspaces, so the link goes there,
+  # and worktrees survive a rebuild like the rest. Only that directory moves,
+  # not the rest of ~/orca. Orca resolves the link when it makes a worktree,
+  # so it and git record the volume's path; the link is what sends new ones
+  # there. Checked against 1.4.284 on 2026-11-30.
+  into_volume "$HOME_WORKSPACES" "$PRIVATE/workspaces" keep
   if [ -z "$OWN_RUNTIME" ] && into_volume "$HOME_RUNTIME" "$PRIVATE/runtime" discard; then
     RUNTIME_ROOT="$PRIVATE/runtime"
     export ORCA_RUNTIME_ROOT="$RUNTIME_ROOT"

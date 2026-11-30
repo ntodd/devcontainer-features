@@ -49,7 +49,8 @@ check "Orca's state is in the volume, private to the user" bash -c '
   [ "$(stat -c %a "$v")" = 700 ] &&
     [ "$(readlink -f ~/.config/orca)" = "$v/config" ] &&
     [ "$(readlink -f ~/.orca)" = "$v/data" ] &&
-    [ "$(readlink -f ~/.local/share/orca-runtime)" = "$v/runtime" ]'
+    [ "$(readlink -f ~/.local/share/orca-runtime)" = "$v/runtime" ] &&
+    [ "$(readlink -f ~/orca/workspaces)" = "$v/workspaces" ]'
 
 # Pretend the desktop has paired, then restart: now supervised.
 sed -i -E 's/"lastSeenAt": *0/"lastSeenAt":1792252400000/' "$HOME/.config/orca/orca-devices.json"

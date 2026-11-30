@@ -1,7 +1,7 @@
 
 # Orca runtime (orca)
 
-Runs the container's own headless Orca runtime (orca serve), installing and updating Orca on every start, so a new Orca release takes a restart rather than an image rebuild. Its pairings, repos, sessions and install are kept in a volume, so they survive a rebuild.
+Runs the container's own headless Orca runtime (orca serve), installing and updating Orca on every start, so a new Orca release takes a restart rather than an image rebuild. Its pairings, repos, sessions, worktrees and install are kept in a volume, so they survive a rebuild.
 
 ## Example Usage
 
@@ -101,7 +101,8 @@ so it kills your session too.
 ## State and rebuilds
 
 A rebuild discards `$HOME` unless the repo mounts it as a volume, and with it
-Orca's keypair and paired devices: every client would have to pair again. So
+Orca's keypair and paired devices, so every client would have to pair again,
+and the worktrees Orca made in it, with any work not pushed. So
 the feature mounts a volume of its own per environment,
 `orca-state-${devcontainerId}`, at `/var/lib/orca-feature`, and `orca-serve`
 keeps Orca's state there, in a directory only the remote user can open (0700),
@@ -112,6 +113,7 @@ with links at the paths Orca and its CLI use:
 | `<user>/config` | `~/.config/orca` | Orca's profile: the E2EE keypair, paired devices, the runtime's id, repos, worktrees and sessions |
 | `<user>/data` | `~/.orca` | Orca's credential directory |
 | `<user>/runtime` | `~/.local/share/orca-runtime` | The runtime install, so a rebuild doesn't download it again |
+| `<user>/workspaces` | `~/orca/workspaces` | The worktrees Orca makes, in its default worktree directory |
 | `machine-id` | `/etc/machine-id` | See below |
 
 Orca is given the profile's real path (`ORCA_USER_DATA_PATH`); it has no such
@@ -119,8 +121,17 @@ setting for `~/.orca`, which is why that one is a link. The mount point lets
 anyone create in it, like `/tmp`, because the remote user's uid can change
 after the image is built (`updateRemoteUserUID`).
 
+**Worktrees.** Orca has no setting for its worktree directory that the feature
+can pass it either. A host with no worktree directory of its own (the host's
+override in Orca's settings) uses `~/orca/workspaces`, so that's where the
+link goes; the rest of `~/orca` stays in `$HOME`. Orca resolves the link when
+it makes a worktree, so Orca and git list it at its path in the volume,
+`/var/lib/orca-feature/<user>/workspaces/<repo>/<name>`, which a rebuild
+keeps. A host override is used as it is, and survives a rebuild only if it
+points into a volume.
+
 After a rebuild a paired client reconnects without pairing again, and its
-repos and sessions are still there. A device has connected, so the runtime
+repos, sessions and worktrees are still there. A device has connected, so the runtime
 starts supervised and prints no offer; `orca-serve --pair` makes one as usual.
 Rebuilding keeps the volume; removing the environment (`docker compose down
 -v`, or destroying it in Foreman) removes it.
