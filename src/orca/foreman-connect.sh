@@ -9,7 +9,7 @@ set -eu
 case "${1:-}" in
   describe)
     cat <<'JSON'
-{"label":"Orca","actions":[{"id":"desktop","label":"Pair a desktop","confirm":"Orca restarts to make a pairing offer, which stops its running agents. Paired clients reconnect."},{"id":"mobile","label":"Pair a phone","confirm":"Orca restarts to make a pairing offer, which stops its running agents. Paired clients reconnect."}]}
+{"label":"Orca","actions":[{"id":"desktop","label":"Pair a desktop"},{"id":"mobile","label":"Pair a phone"}]}
 JSON
     ;;
   run)

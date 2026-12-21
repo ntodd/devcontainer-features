@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Unit tests for `orca-serve --pair` and the Foreman connect hook, against a
-# fake runtime and a stubbed orca-install.sh. Linux only, like the script:
+# fake runtime and a stubbed orca-install.sh. Linux only, like the script, and
+# needs python3:
 #
 #   bash test/orca/unit/test-orca-pair.sh
 set -u
@@ -8,7 +9,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC="$HERE/../../../src/orca"
 W=$(mktemp -d)
-trap 'pkill -f -- "$W/" 2>/dev/null; rm -rf "$W"' EXIT
+trap 'pkill -9 -f -- "$W/" 2>/dev/null; rm -rf "$W"' EXIT
 
 mkdir -p "$W/bin"
 cp "$SRC/orca-serve.sh" "$W/bin/orca-serve.sh"
@@ -17,261 +18,199 @@ printf '#!/bin/sh\nexit 0\n' >"$W/bin/orca-install.sh"
 export HOME="$W/home"
 export ORCA_RUNTIME_ROOT="$W/root"
 export ORCA_SERVE_PORT=47125
-export ORCA_PAIRING_ADDRESS=env-1
 # State in HOME, as without the feature's volume (test-orca-state.sh covers it).
 export ORCA_STATE_VOLUME=
-export ORCA_PAIRING_WAIT=10
-export ORCA_PAIRING_WATCH_INTERVAL=0.2
-CFG="$HOME/.config/orca"
-ARGS="$W/apprun.args"
+export ORCA_SERVE_WAIT=10
+unset TS_HOSTNAME ORCA_PAIRING_ADDRESS
+SERVES="$W/serve.args"
+PAIRS="$W/pair.args"
 LOG="$HOME/orca-serve.log"
-mkdir -p "$CFG"
+mkdir -p "$HOME"
 
-# A runtime that records how it was started and, like orcad, adds an unused
-# offer to orca-devices.json and prints its pairing URL unless supervised.
-# The code is base64url JSON naming the offer's device. FAKE_DELAY holds the
-# offer back; FAKE_SILENT never prints one.
+# An orca-ide that serves, and makes offers for the server that's up, like the
+# real one. An unused offer is the same one each time. FAKE_PAIR: "refuse" is
+# an error from Orca, "garbage" isn't an answer at all.
 mkdir -p "$ORCA_RUNTIME_ROOT/1.0.0/bin"
 cat >"$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide" <<EOF
-#!/bin/sh
-echo "\$*" >>"$ARGS"
-case "\$*" in
-  *--supervise*) echo "Pairing URL: hidden because this supervised server is not writing to a terminal." ;;
-  *)
-    # A QR code, say: the offer in a form that isn't its URL.
-    [ -n "\${FAKE_EXIT:-}" ] && { echo "Pairing URL: hidden code=LEAK"; echo "boot failed"; exit 1; }
-    [ -n "\${FAKE_SILENT:-}" ] && { echo "QRSECRET"; exec sleep 60; }
-    sleep "\${FAKE_DELAY:-0}"
-    id="dev-\$\$"
-    printf '[{"deviceId": "%s", "scope": "runtime", "lastSeenAt": 0}]\n' "\$id" >"$CFG/orca-devices.json"
-    code=\$(printf '{"v":2,"pairedDeviceId":"%s"}' "\$id" | base64 -w0 | tr '+/' '-_' | tr -d '=')
-    if [ -n "\${FAKE_PARTIAL:-}" ]; then
-      printf 'Pairing URL: orca://pair?code=%s' "\$(printf '%s' "\$code" | cut -c1-6)"
-      sleep 1.5
-      printf '%s\n' "\$(printf '%s' "\$code" | cut -c7-)"
-    else
-      echo "Pairing URL: orca://pair?code=\$code"
-    fi
-    ;;
-esac
-exec python3 -c "import socket,sys,time
+#!/bin/bash
+[ -z "\${ORCA_ENVIRONMENT:-}\${ORCA_PAIRING_CODE:-}" ] || { echo '{"error": {"message": "not this server"}}'; exit 1; }
+case "\$1" in
+  serve)
+    echo "\$*" >>"$SERVES"
+    echo "\${ORCA_SERVE_PORT:-none} \${ORCA_PAIRING_ADDRESS:-none}" >"$W/serve.env"
+    [ -z "\${FAKE_EXIT:-}" ] || { echo "boot failed"; exit 1; }
+    exec python3 -c "import socket,sys,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)" "$ORCA_SERVE_PORT" "$ORCA_RUNTIME_ROOT/"
+s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(120)" "\$3" "\$0" ;;
+  pair)
+    echo "\$*" >>"$PAIRS"
+    scope=runtime
+    [[ "\$*" == *--mobile* ]] && scope=mobile
+    case "\${FAKE_PAIR:-}" in
+      refuse)
+        printf '{\n  "ok": false,\n  "error": {\n    "code": "x",\n    "message": "No \\\\"pairing\\\\" here."\n  }\n}\n'
+        exit 1 ;;
+      unavailable)
+        printf '{\n  "ok": true,\n  "result": {\n    "available": false,\n    "reason": "x",\n    "guidance": "Use a reachable hostname."\n  }\n}\n'
+        exit 0 ;;
+      garbage) echo "code=LEAK oops"; exit 0 ;;
+    esac
+    printf '{\n  "ok": true,\n  "result": {\n    "scope": "%s",\n    "pairingUrl": "orca://pair?code=OFFER_%s-1",\n    "qr": "QRSECRET"\n  }\n}\n' "\$scope" "\$scope" ;;
+esac
 EOF
 chmod +x "$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide"
-ln -sfn "$ORCA_RUNTIME_ROOT/1.0.0" "$ORCA_RUNTIME_ROOT/current"
+ln -sfn 1.0.0 "$ORCA_RUNTIME_ROOT/current"
 
 pass=0 fail=0
 check() {
   if eval "$2"; then pass=$((pass + 1)); echo "ok   $1"
   else fail=$((fail + 1)); echo "FAIL $1"; sed 's/^/     | /' "$W/out" "$W/err" 2>/dev/null; fi
 }
-
-paired() { echo '[{"deviceId": "old", "lastSeenAt": 1792611797280}]' >"$CFG/orca-devices.json"; }
-stop_all() { pkill -f -- "$W/" 2>/dev/null; sleep 0.3; rm -f "$ARGS"; }
-pair() {
-  bash "$W/bin/orca-serve.sh" --pair "$@" >"$W/out" 2>"$W/err"
-  echo $? >"$W/rc"
-}
+serve() { bash "$W/bin/orca-serve.sh" "$@" >"$W/out" 2>"$W/err"; echo $? >"$W/rc"; }
 rc() { cat "$W/rc"; }
 json() { tail -n 1 "$W/out"; }
-started_with() { [ -s "$ARGS" ] && tail -n 1 "$ARGS" | grep -q -- "$1"; }
-eventually() {
-  for _ in $(seq 1 50); do eval "$1" && return 0; sleep 0.2; done
-  return 1
-}
-# The device the offer in the last --pair output names.
-device() {
-  json | grep -o 'code=[A-Za-z0-9_-]*' | sed 's/^code=//' | tr '_-' '/+' |
-    { read -r c; while [ $((${#c} % 4)) -ne 0 ]; do c="$c="; done; printf '%s' "$c"; } |
-    base64 -d | grep -o '"pairedDeviceId":"[^"]*"' | cut -d'"' -f4
-}
-use_offer() {
-  printf '[{"deviceId": "%s", "scope": "runtime", "lastSeenAt": 1793035544560}]\n' "$(device)" \
-    >"$CFG/orca-devices.json"
-}
+server() { pgrep -f -- "$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide\$"; }
+starts() { grep -c . "$SERVES" 2>/dev/null || true; }
+stop_all() { pkill -9 -f -- "$ORCA_RUNTIME_ROOT/" 2>/dev/null; sleep 0.3; rm -f "$SERVES" "$PAIRS"; }
 
-# 1. A desktop offer from a runtime that's already paired: it restarts into
-#    pairing mode, and the offer is the only thing on stdout, as JSON.
-paired
-pair desktop
+# 1. A new profile starts like any other: supervised, with no offer. An offer
+#    is only made when it's asked for, so the log never holds one.
+TS_HOSTNAME=env-1 serve
+check "a new profile starts supervised" 'grep -q -- "--supervise" "$SERVES"'
+check "and makes no offer" 'grep -q -- "--no-pairing" "$SERVES"'
+check "the log is this user's alone" '[ "$(stat -c %a "$LOG")" = 600 ]'
+
+# 2. A desktop offer, from the server that's running.
+before=$(server)
+serve --pair desktop
 check "desktop: succeeds" '[ "$(rc)" = 0 ]'
 check "desktop: stdout is one line" '[ "$(wc -l <"$W/out")" = 1 ]'
 check "desktop: prints the offer as JSON" \
-  'json | grep -Eq "^\{\"value\":\"orca://pair\?code=[A-Za-z0-9_-]+\",\"qr\":false,\"note\":\"[^\"]+\"\}$"'
-check "desktop: starts unsupervised" '! started_with --supervise'
-check "desktop: not a mobile offer" '! started_with --mobile-pairing'
-check "desktop: advertises the pairing address" 'started_with "--pairing-address env-1"'
+  'json | grep -Eq "^\{\"value\":\"orca://pair\?code=OFFER_runtime-1\",\"qr\":false,\"note\":\"[^\"]+\"\}$"'
+check "desktop: the server is the same process" '[ -n "$before" ] && [ "$(server)" = "$before" ] && [ "$(starts)" = 1 ]'
+check "desktop: the offer is nowhere but stdout" '! grep -q OFFER_ "$W/err" "$LOG"'
 
-# 1b. Read through a pipe, the way Foreman's agent reads it, it returns as soon
-#     as the offer is out: nothing it leaves running holds stdout open.
+# 3. An SSH session has no TS_HOSTNAME. The offer still names the address the
+#    server was started with, not this machine's own guess.
+check "offers the address the server started with" 'grep -qx "pair --address env-1 --json" "$PAIRS"'
+ORCA_PAIRING_ADDRESS=env-1.example serve --pair desktop
+check "unless told another" 'tail -n 1 "$PAIRS" | grep -q -- "--address env-1.example "'
+serve --pair desktop
+check "for that offer only" 'tail -n 1 "$PAIRS" | grep -q -- "--address env-1 "'
+serve --restart
+check "a restart over SSH keeps the address" 'tail -n 1 "$SERVES" | grep -q -- "--pairing-address env-1 "'
+
+TS_HOSTNAME=env-2 serve --pair desktop
+check "the server's address wins over this shell's" 'tail -n 1 "$PAIRS" | grep -q -- "--address env-1 "'
+ORCA_ENVIRONMENT=other ORCA_PAIRING_CODE=x serve --pair desktop
+check "pairs this server, whichever one the shell's orca uses" '[ "$(rc)" = 0 ] && json | grep -q OFFER_runtime-1'
+
+ORCA_PAIRING_ADDRESS=env-1.example serve --restart
+TS_HOSTNAME=env-1 serve --restart
+check "a restart keeps an address it was given before" 'tail -n 1 "$SERVES" | grep -q -- "--pairing-address env-1.example "'
+check "Orca's terminals don't inherit the port or address" 'grep -qx "none none" "$W/serve.env"'
+
+# An SSH session doesn't know the server's port either.
 stop_all
-paired
-# Merged with stderr, as the agent reads it: the last line is the result.
+ORCA_SERVE_PORT=47136 TS_HOSTNAME=env-1 serve
+before=$(server)
+env -u ORCA_SERVE_PORT bash "$W/bin/orca-serve.sh" --pair desktop >"$W/out" 2>"$W/err"
+check "finds the server on the port it was started with" \
+  'json | grep -q OFFER_runtime-1 && [ "$(server)" = "$before" ] && [ "$(starts)" = 1 ]'
+env -u ORCA_SERVE_PORT bash "$W/bin/orca-serve.sh" --restart >"$W/out" 2>"$W/err"
+check "a restart over SSH keeps the port" 'tail -n 1 "$SERVES" | grep -q -- "--port 47136 "'
+before=$(server)
+ORCA_SERVE_PORT=47137 ORCA_BOOT_WAIT=1 serve --pair desktop
+check "doesn't stop a server it can't reach to pair" \
+  '[ "$(rc)" != 0 ] && [ ! -s "$W/out" ] && [ "$(server)" = "$before" ] && grep -q -- "--restart" "$W/err"'
+stop_all
+serve
+
+# 4. A phone's is a QR code.
+serve --pair mobile
+check "mobile: succeeds" '[ "$(rc)" = 0 ]'
+check "mobile: asks Orca for a mobile offer" 'tail -n 1 "$PAIRS" | grep -q -- "--mobile"'
+check "mobile: asks for a QR" 'json | grep -q "\"value\":\"orca://pair?code=OFFER_mobile-1\",\"qr\":true"'
+
+# 5. Read through a pipe, the way Foreman's agent reads it, merged with stderr:
+#    the last line is the result.
 timeout 20 bash -c '"$0" --pair desktop 2>&1 | timeout 10 cat; echo "${PIPESTATUS[0]} ${PIPESTATUS[1]}" >"$1"' \
   "$W/bin/orca-serve.sh" "$W/pipe.rc" >"$W/out"
-echo $? >"$W/rc"
-check "pipe: returns, and so does the reader" '[ "$(rc)" = 0 ] && [ "$(cat "$W/pipe.rc")" = "0 0" ]'
-check "pipe: the last line of the merged output is the offer, as JSON" \
-  'grep -v "^\s*$" "$W/out" | tail -n 1 | python3 -c "import json,sys; assert json.load(sys.stdin)[\"value\"].startswith(\"orca://pair?code=\")"'
-check "pipe: the offer is only on that line" '[ "$(grep -c "orca://" "$W/out")" = 1 ]'
+check "pipe: returns, and so does the reader" '[ "$(cat "$W/pipe.rc")" = "0 0" ]'
+check "pipe: the last line is the offer, as JSON" \
+  'tail -n 1 "$W/out" | python3 -c "import json,sys; assert json.load(sys.stdin)[\"value\"].startswith(\"orca://pair?code=\")"'
 
-# 1c. The log holds a live offer: only this user can read it.
+# 6. Orca refuses: fails with its reason, which is safe to show.
+FAKE_PAIR=refuse serve --pair desktop
+check "refused: fails, with nothing on stdout" '[ "$(rc)" != 0 ] && [ ! -s "$W/out" ]'
+check "refused: says why" 'grep -q "No .*pairing.* here" "$W/err"'
+FAKE_PAIR=unavailable serve --pair desktop
+check "unavailable: fails, saying what to do" '[ "$(rc)" != 0 ] && [ ! -s "$W/out" ] && grep -q "Use a reachable hostname" "$W/err"'
+FAKE_PAIR=garbage serve --pair desktop
+check "no offer in the answer: fails" '[ "$(rc)" != 0 ] && [ ! -s "$W/out" ]'
+check "no offer in the answer: doesn't repeat it" '! grep -q LEAK "$W/err"'
+
+# 7. Unknown kinds are refused.
+serve --pair laptop
+check "unknown kind: exit 2" '[ "$(rc)" = 2 ] && [ "$(starts)" = 1 ]'
+
+# 8. Nothing serving: it's started first. What it leaves running doesn't hold
+#    the caller's stdout open.
 stop_all
-paired
-(umask 022 && pair desktop)
-check "log: private whatever the umask" '[ "$(stat -c %a "$LOG")" = 600 ]'
-
-# 1d. A line still being written isn't an offer yet.
+timeout 20 bash -c '"$0" --pair desktop 2>"$2" | timeout 15 cat; echo "${PIPESTATUS[0]} ${PIPESTATUS[1]}" >"$1"' \
+  "$W/bin/orca-serve.sh" "$W/pipe.rc" "$W/err" >"$W/out"
+check "not serving: starts it, then pairs" '[ "$(cat "$W/pipe.rc")" = "0 0" ] && [ "$(starts)" = 1 ]'
+check "not serving: stdout is still only the offer" '[ "$(wc -l <"$W/out")" = 1 ] && json | grep -q OFFER_runtime-1'
 stop_all
-paired
-FAKE_PARTIAL=1 pair desktop
-check "partial line: waits for the whole code" '[ -n "$(device)" ] && [ "$(device)" != "" ] && json | grep -q "code=[A-Za-z0-9_-]\{20,\}"'
-
-# 2. Once the offer is used, the watcher restarts the runtime supervised.
-use_offer
-check "watcher: restarts supervised once the offer is used" 'eventually "started_with --supervise"'
+rm -rf "$HOME/.local/state/orca-feature"
+ORCA_PAIRING_ADDRESS=once.example serve --pair desktop
+check "not serving: nor is it kept when there's no other" \
+  'grep -q -- "--address once.example " "$PAIRS" && grep -q -- "--pairing-address 127.0.0.1 " "$SERVES"'
 stop_all
-
-# 3. A mobile offer is a QR.
-paired
-pair mobile
-check "mobile: succeeds" '[ "$(rc)" = 0 ]'
-check "mobile: starts with --mobile-pairing" 'started_with --mobile-pairing'
-check "mobile: asks for a QR" 'json | grep -q "\"qr\":true"'
+rm -rf "$HOME/.local/state/orca-feature"
+ORCA_PAIRING_ADDRESS=once.example TS_HOSTNAME=env-1 serve --pair desktop
+check "not serving: an address for the offer is only for the offer" \
+  'grep -q -- "--address once.example " "$PAIRS" && grep -q -- "--pairing-address env-1 " "$SERVES"'
+serve --pair desktop
+check "not serving: the next offer is back to the server's" 'tail -n 1 "$PAIRS" | grep -q -- "--address env-1 "'
+ORCA_PAIRING_ADDRESS=127.0.0.1 serve --restart
+TS_HOSTNAME=env-1 serve --pair desktop
+check "offers 127.0.0.1 if that's what the server was started with" 'tail -n 1 "$PAIRS" | grep -q -- "--address 127.0.0.1 "'
 stop_all
+FAKE_EXIT=1 serve --pair desktop
+check "can't start: fails, saying why" '[ "$(rc)" != 0 ] && [ ! -s "$W/out" ] && grep -q "boot failed" "$W/err"'
 
-# 4. The log from before the restart can't answer: its offer is gone.
-paired
-printf 'Pairing URL: orca://pair?code=OLDOFFER\n' >"$LOG"
-FAKE_DELAY=1 pair desktop
-check "stale log: succeeds" '[ "$(rc)" = 0 ]'
-check "stale log: not the previous offer" '! grep -q OLDOFFER "$W/out"'
+# 9. Two at once.
 stop_all
-
-# 5. No offer in time: fails, and prints nothing a caller could take for one.
-paired
-FAKE_SILENT=1 ORCA_PAIRING_WAIT=2 pair desktop
-check "no offer: fails" '[ "$(rc)" != 0 ]'
-check "no offer: nothing on stdout" '[ ! -s "$W/out" ]'
-check "no offer: says why" 'grep -q "no pairing offer" "$W/err"'
-check "no offer: doesn't repeat the log, which can hold the offer" '! grep -q QRSECRET "$W/err"'
-stop_all
-
-# 5b. A runtime that dies instead of making one fails straight away.
-paired
-SECONDS=0
-FAKE_EXIT=1 pair desktop
-check "runtime exits: fails without waiting it out" '[ "$(rc)" != 0 ] && [ "$SECONDS" -lt 8 ]'
-check "runtime exits: says why, and nothing of an offer" 'grep -q "boot failed" "$W/err" && ! grep -q LEAK "$W/err"'
-stop_all
-
-# 6. Unknown kinds are refused before anything restarts.
-paired
-pair laptop
-check "unknown kind: exit 2" '[ "$(rc)" = 2 ]'
-check "unknown kind: nothing restarted" '[ ! -e "$ARGS" ]'
-
-# 7. An unused offer leaves the runtime as it is once the watcher gives up:
-#    a restart then would kill agents started in the meantime.
-paired
-ORCA_PAIRING_WATCH_SECONDS=1 pair desktop
-sleep 2
-check "watcher timeout: no supervised restart" '! started_with --supervise'
-stop_all
-
-# 8. A second offer replaces the first one's watcher.
-paired
-pair desktop
-first=$(device)
-pair desktop
-printf '[{"deviceId": "%s", "lastSeenAt": 1793035544560}]\n' "$first" >"$CFG/orca-devices.json"
-sleep 1.5
-check "second offer: the first watcher is gone" '! started_with --supervise'
-stop_all
-
-# 8b. A restart by hand stops the watcher: once that offer is used, it would
-#     otherwise restart the runtime that replaced the one it watched.
-paired
-pair desktop
-bash "$W/bin/orca-serve.sh" --restart >/dev/null 2>&1
-starts=$(wc -l <"$ARGS")
-use_offer
-sleep 1.5
-check "manual restart: stops the watcher" '! pgrep -f -- "--watch-pairing" >/dev/null'
-check "manual restart: nothing restarts the runtime after it" '[ "$(wc -l <"$ARGS")" = "$starts" ]'
-stop_all
-
-# 8b'. So does starting it again after the pairing runtime died.
-paired
-pair desktop
-pkill -9 -f -- "$ORCA_RUNTIME_ROOT/" 2>/dev/null
-sleep 0.3
-bash "$W/bin/orca-serve.sh" >/dev/null 2>&1
-starts=$(wc -l <"$ARGS")
-use_offer
-sleep 1.5
-check "plain start: stops the watcher" '! pgrep -f -- "--watch-pairing" >/dev/null'
-check "plain start: nothing restarts the runtime after it" '[ "$(wc -l <"$ARGS")" = "$starts" ]'
-stop_all
-
-# 8b''. A pid file left from another container names whatever has that pid
-#       now, which isn't the watcher.
-sleep 60 &
-bystander=$!
-mkdir -p "$HOME/.local/state/orca-feature"
-echo "$bystander 12345" >"$HOME/.local/state/orca-feature/pairing-watch.pid"
-paired
-pair desktop
-check "stale pid file: leaves another process alone" 'kill -0 "$bystander" 2>/dev/null'
-kill "$bystander" 2>/dev/null
-stop_all
-
-# 8b'''. A watcher whose offer was used while something else held the lock
-#        waits for it; until then it's still the watcher, and cancelling it
-#        then means it doesn't restart anything.
-paired
-pair desktop
-STATE_DIR="$HOME/.local/state/orca-feature"
-exec 8>"$STATE_DIR/lifecycle.lock"
-flock 8
-use_offer
-eventually 'pgrep -f -- "--watcher-restart" >/dev/null'
-check "held lock: the waiting watcher is still recognized as one" \
-  'read -r p _ <"$STATE_DIR/pairing-watch.pid" && tr "\0" " " </proc/$p/cmdline | grep -q -- --watcher-restart'
-starts=$(wc -l <"$ARGS")
-rm -f "$STATE_DIR/pairing-watch.pid"
-exec 8>&-
-sleep 1.5
-check "held lock: once cancelled, it restarts nothing" '[ "$(wc -l <"$ARGS")" = "$starts" ]'
-check "held lock: and it's gone" '! pgrep -f -- "--watcher-restart" >/dev/null'
-stop_all
-
-# 8c. Two at once take turns: each gets its own offer, of its own kind.
-paired
-bash "$W/bin/orca-serve.sh" --pair desktop >"$W/a.out" 2>/dev/null &
-a=$!
-bash "$W/bin/orca-serve.sh" --pair mobile >"$W/b.out" 2>/dev/null &
-b=$!
+bash "$W/bin/orca-serve.sh" --pair desktop >"$W/a.out" 2>/dev/null & a=$!
+bash "$W/bin/orca-serve.sh" --pair mobile >"$W/b.out" 2>/dev/null & b=$!
 wait $a; ra=$?
 wait $b; rb=$?
-check "concurrent: both succeed" '[ "$ra" = 0 ] && [ "$rb" = 0 ]'
-check "concurrent: each gets its kind" \
-  'grep -q "\"qr\":false" "$W/a.out" && grep -q "\"qr\":true" "$W/b.out"'
-value() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["value"])' "$1"; }
-check "concurrent: two different offers" '[ "$(value "$W/a.out")" != "$(value "$W/b.out")" ]'
-check "concurrent: one watcher left" '[ "$(pgrep -fc -- "--watch-pairing")" = 1 ]'
+check "concurrent: both succeed, from one server" '[ "$ra$rb" = 00 ] && [ "$(starts)" = 1 ]'
+check "concurrent: each gets its kind" 'grep -q "\"qr\":false" "$W/a.out" && grep -q "\"qr\":true" "$W/b.out"'
 stop_all
 
-# 9. The Foreman connect hook.
+# 10. Asked while the first start is still installing Orca: waits for it, then
+#     offers the address it started with.
+rm -rf "$HOME/.local/state/orca-feature"
+printf '#!/bin/sh\nsleep 2\n' >"$W/bin/orca-install.sh"
+TS_HOSTNAME=env-1 bash "$W/bin/orca-serve.sh" >/dev/null 2>&1 & a=$!
+sleep 1
+serve --pair desktop
+wait $a
+check "during the first start: offers that start's address" '[ "$(rc)" = 0 ] && tail -n 1 "$PAIRS" | grep -q -- "--address env-1 "'
+printf '#!/bin/sh\nexit 0\n' >"$W/bin/orca-install.sh"
+stop_all
+
+# 11. The Foreman connect hook.
 HOOK="$SRC/foreman-connect.sh"
 mkdir -p "$W/stub"
 cat >"$W/stub/orca-serve" <<EOF
 #!/bin/sh
 echo "orca-serve \$*" >"$W/stub.args"
 if [ -n "\${STUB_FAIL:-}" ]; then
-  echo "orca-install: 1.4.241 is current" >&2
-  echo 'orca-serve: no pairing offer after 120s; see "/home/x/orca-serve.log"' >&2
+  echo "orca-install: 1.4.317 is current" >&2
+  echo 'orca-serve: Orca made no pairing offer; see "/home/x/orca-serve.log"' >&2
   exit 1
 fi
 echo '{"value":"x"}'
@@ -282,8 +221,7 @@ hook describe
 check "hook describe: succeeds" '[ "$(rc)" = 0 ]'
 check "hook describe: is JSON with both actions" \
   'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert [a[\"id\"] for a in d[\"actions\"]] == [\"desktop\",\"mobile\"], d" "$W/out"'
-check "hook describe: every action asks for confirmation" \
-  'python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert all(a.get(\"confirm\") for a in d[\"actions\"])" "$W/out"'
+check "hook describe: nothing to confirm, since nothing stops" '! grep -q confirm "$W/out"'
 hook run mobile
 check "hook run: hands off to orca-serve --pair" 'grep -qx "orca-serve --pair mobile" "$W/stub.args"'
 hook run other

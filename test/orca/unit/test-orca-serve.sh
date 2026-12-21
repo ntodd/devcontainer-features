@@ -41,7 +41,7 @@ while [ \$# -gt 0 ]; do
   case "\$1" in
     --port) port=\$2; shift ;;
     --pairing-address) shift ;;
-    --supervise | --force | --mobile-pairing | --no-pairing) ;;
+    --supervise | --force | --no-pairing) ;;
     *) echo "Unknown flag \$1 for command: serve"; exit 1 ;;
   esac
   shift
@@ -49,8 +49,6 @@ done
 case "\${FAKE_BOOT:-}" in
   exit)
     echo "boot failed: no such profile"
-    echo "Pairing URL: orca://pair?code=LIVEOFFER"
-    echo "█▀▀ QRSECRET ▀▀█"
     exit 1 ;;
   hang) exec -a "\$0" sleep 60 ;;
 esac
@@ -112,12 +110,11 @@ check "starts with --force, past an old give-up record" 'started_with --force'
 check "only returns once the runtime is serving" '[ "$(rc)" = 0 ] && serving'
 stop_fake
 
-# 3. Pairing mode isn't supervised, so there's nothing to force.
+# 3. So does a profile no device has paired with: offers are made by the
+#    running server (test-orca-pair.sh).
 leftovers && unpaired
 run
-check "pairing mode starts without --supervise or --force" \
-  '[ -s "$ARGS" ] && ! started_with --supervise && ! started_with --force'
-check "pairing mode comes up too" '[ "$(rc)" = 0 ] && serving'
+check "a new profile starts supervised too" 'started_with --supervise && started_with --no-pairing && serving'
 stop_fake
 
 # 4. Something is serving: it's running, so nothing of its is stale.
@@ -128,13 +125,11 @@ check "leaves a serving runtime's lock alone" '[ -e "$CFG/orcad.lock" ] && [ -e 
 check "doesn't start a second runtime" '[ ! -s "$ARGS" ]'
 unlisten
 
-# 5. A runtime that dies while booting is a failed start, and says why. Not
-#    the whole log: in pairing mode that can hold a live offer.
+# 5. A runtime that dies while booting is a failed start, and says why.
 leftovers && unpaired
 FAKE_BOOT=exit run
 check "a runtime that exits during boot is a failure" '[ "$(rc)" != 0 ]'
 check "and the reason is printed" 'grep -q "boot failed: no such profile" "$W/out"'
-check "but not an offer from the log" '! grep -Eq "LIVEOFFER|QRSECRET" "$W/out"'
 
 # 6. One that never listens is a failure too, but it's left running: it may
 #    only be slow.

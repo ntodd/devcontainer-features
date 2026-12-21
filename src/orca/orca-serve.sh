@@ -30,6 +30,7 @@ set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 # shellcheck source=/dev/null
 [ -r "$here/options" ] && . "$here/options"
+OWN_PORT=${ORCA_SERVE_PORT:-}
 export ORCA_SERVE_PORT="${ORCA_SERVE_PORT:-${ORCA_DEFAULT_PORT:-6768}}"
 export ORCA_VERSION="${ORCA_VERSION:-${ORCA_DEFAULT_VERSION:-}}"
 PORT=$ORCA_SERVE_PORT
@@ -41,17 +42,11 @@ if [ -n "${NODE_OPTIONS:-}" ]; then
   unset NODE_OPTIONS
 fi
 
-# The address clients reach the runtime at, advertised in pairing offers. In a
-# Foreman environment that's its tailnet name, which the overlay sets as
-# TS_HOSTNAME; if a client can't resolve short MagicDNS names, set the
-# pairingAddress option or ORCA_PAIRING_ADDRESS to the FQDN
-# (<slug>.<tailnet>.ts.net). Elsewhere 127.0.0.1, which pairs only through a
-# port forward, rather than failing the lifecycle hook.
-PAIRING_ADDRESS="${ORCA_PAIRING_ADDRESS:-${ORCA_DEFAULT_PAIRING_ADDRESS:-${TS_HOSTNAME:-}}}"
-if [ -z "$PAIRING_ADDRESS" ]; then
-  PAIRING_ADDRESS=127.0.0.1
-  echo "orca-serve: no pairing address (pairingAddress option, ORCA_PAIRING_ADDRESS or TS_HOSTNAME); advertising 127.0.0.1" >&2
-fi
+# What the runtime was last started with, for a shell that doesn't have it. An
+# SSH session gets neither TS_HOSTNAME nor an ORCA_* set on the container.
+STATE="$HOME/.local/state/orca-feature"
+saved() { cat "$STATE/$1" 2>/dev/null; }
+
 # Orca's state: its profile (~/.config/orca: the E2EE keypair, paired devices,
 # repos, sessions), its credential directory (~/.orca), the runtime install,
 # and the worktrees it makes (~/orca/workspaces, its default worktree
@@ -67,7 +62,7 @@ HOME_DATA="$HOME/.orca"
 HOME_RUNTIME="$HOME/.local/share/orca-runtime"
 HOME_WORKSPACES="$HOME/orca/workspaces"
 # Set by hand, or inherited from the orca-serve that started the runtime this
-# runs under (one of its terminals, or a pairing watcher): used as they are.
+# runs under (one of its terminals): used as they are.
 OWN_CFG=${ORCA_USER_DATA_PATH:-}
 OWN_RUNTIME=${ORCA_RUNTIME_ROOT:-}
 CFG=${OWN_CFG:-$HOME_CFG}
@@ -78,10 +73,6 @@ if [ -n "$STATE_VOLUME" ] && [ -d "$STATE_VOLUME" ]; then
 fi
 LOG="$HOME/orca-serve.log"
 
-DEVICES="$CFG/orca-devices.json"
-STATE="$HOME/.local/state/orca-feature"
-WATCHER="$STATE/pairing-watch.pid"
-
 # What a runtime of this environment runs from, wherever its state is or was:
 # the runtime install, and two places in the profile: .orca-remote, where an
 # update started from a client puts the server it switches to, and
@@ -91,8 +82,8 @@ WATCHER="$STATE/pairing-watch.pid"
 # orca-ide is caught.
 runtime_paths() {
   local cfg
-  printf '%s\n' "$RUNTIME_ROOT/" "$HOME_RUNTIME/" ${PRIVATE:+"$PRIVATE/runtime/"}
-  for cfg in "$CFG" "$HOME_CFG" ${PRIVATE:+"$PRIVATE/config"}; do
+  printf '%s\n' "$RUNTIME_ROOT/" "$HOME_RUNTIME/" "$(readlink -m "$HOME_RUNTIME")/" ${PRIVATE:+"$PRIVATE/runtime/"}
+  for cfg in "$CFG" "$HOME_CFG" "$(readlink -m "$HOME_CFG")" ${PRIVATE:+"$PRIVATE/config"}; do
     printf '%s\n' "$cfg/.orca-remote/" "$cfg/orcad-artifacts/"
   done
 }
@@ -214,51 +205,12 @@ place_state() {
     RUNTIME_ROOT="$PRIVATE/runtime"
     export ORCA_RUNTIME_ROOT="$RUNTIME_ROOT"
   fi
-  DEVICES="$CFG/orca-devices.json"
 }
 
-# An offer's code is base64url JSON; the device it pairs is its pairedDeviceId.
-offer_payload() {
-  printf '%s' "${1#*code=}" | tr '_-' '/+' |
-    { read -r c; while [ $((${#c} % 4)) -ne 0 ]; do c="$c="; done; printf '%s' "$c"; } |
-    base64 -d 2>/dev/null
-}
-
-offer_device() {
-  offer_payload "$1" | grep -o '"pairedDeviceId":"[^"]*"' | cut -d'"' -f4
-}
-
-# A process's start time, which with its pid tells it apart from a later
-# process given the same pid. The pid file is in HOME, which can be a volume
-# that outlives the container and its processes.
-proc_start() {
-  local stat
-  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
-  # After the command name, which is in parentheses and can hold spaces.
-  # shellcheck disable=SC2086 # the fields are what's wanted
-  set -- ${stat##*) }
-  printf '%s' "${20}"
-}
-
-# The pairing URL a runtime printed, from complete lines only: a line still
-# being written could hold half a code, and read fails on one without its
-# newline. Its code has to decode to a JSON object.
-log_offer() {
-  local line offer=
-  [ -r "$LOG" ] || return 0
-  while IFS= read -r line; do
-    if [[ $line =~ ^Pairing\ URL:\ (orca://pair\?code=[A-Za-z0-9_-]+=*)$ ]]; then
-      offer=${BASH_REMATCH[1]}
-    fi
-  done <"$LOG"
-  [ -n "$offer" ] && offer_payload "$offer" | grep -q '^{.*}$' && printf '%s' "$offer"
-}
-
-# The runtime exited while booting. Its last words say why, but not all of
-# them: in pairing mode the log can hold a live offer, as a URL or a QR code.
+# The runtime exited while booting. Its last words say why.
 server_died() {
   echo "orca-serve: the runtime exited before it was serving; see $LOG" >&2
-  grep -Ev 'orca://|code=|█|▀|▄|^[[:space:]]*$' "$LOG" 2>/dev/null | tail -n 5 | cut -c1-300 >&2
+  grep -v '^[[:space:]]*$' "$LOG" 2>/dev/null | tail -n 5 | cut -c1-300 >&2
 }
 
 # Waits for the runtime started as process $1 to serve, for up to $2 seconds.
@@ -275,36 +227,30 @@ wait_for_server() {
   done
 }
 
-# Whether a device has connected: orcad keeps every offer in orca-devices.json,
-# with lastSeenAt 0 until it's used. Read as flat objects, so formatting
-# doesn't matter.
-device_seen() {
-  tr -d '\n' 2>/dev/null <"$DEVICES" | grep -o '{[^{}]*}' | grep -F "\"$1\"" |
-    grep -Eq '"lastSeenAt": *[1-9]'
+# A pairing offer from the runtime that's serving, printed to stdout as one line
+# of JSON ({"value", "qr", "note"}) and nothing else, which is what Foreman's
+# connect hook hands back. Orca makes it without restarting, and an offer that
+# hasn't been used is the same one next time. It's a bearer secret: it goes to
+# stdout only, never to stderr or the log.
+print_offer() {
+  local answer offer why qr=false note="In Orca, add a remote environment and paste this pairing code."
+  local args=(pair --address "$OFFER_ADDRESS" --json)
+  if [ "$1" = mobile ]; then
+    args=(pair --mobile --address "$OFFER_ADDRESS" --json)
+    qr=true note="Scan it with the Orca app on your phone."
+  fi
+  # Without what would send the orca CLI to a remote environment instead.
+  answer=$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE ORCA_USER_DATA_PATH="$CFG" "$RUNTIME_ROOT/current/bin/orca-ide" "${args[@]}" 2>/dev/null 9>&-)
+  if [[ $answer =~ \"pairingUrl\":\ *\"(orca://pair\?code=[A-Za-z0-9_-]+=*)\" ]]; then
+    offer=${BASH_REMATCH[1]}
+    printf '{"value":"%s","qr":%s,"note":"%s"}\n' "$offer" "$qr" "$note"
+    return 0
+  fi
+  # An error has a message, and an offer Orca can't make has guidance.
+  [[ $answer =~ \"(message|guidance)\":\ *\"(([^\"\\]|\\.)*)\" ]] && why=${BASH_REMATCH[2]}
+  echo "orca-serve: Orca made no pairing offer${why:+: $why}" >&2
+  return 1
 }
-
-# --watch-pairing <device>: started in the background by --pair. Pairing mode
-# isn't supervised, so once the offer has been used this restarts the runtime,
-# which a used offer makes supervised. One never used is left as it is after
-# ORCA_PAIRING_WATCH_SECONDS: a restart then would kill agents started since.
-if [ "${1:-}" = --watch-pairing ]; then
-  device=${2:?--watch-pairing needs a device id}
-  interval=${ORCA_PAIRING_WATCH_INTERVAL:-2}
-  deadline=$(( $(date +%s) + ${ORCA_PAIRING_WATCH_SECONDS:-900} ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    if device_seen "$device"; then
-      # --pair exported these for its own start; this one is the opposite.
-      # Same pid, so it's still the watcher while it waits for the lock.
-      unset ORCA_PAIRING ORCA_MOBILE_PAIRING
-      exec bash "$0" --watcher-restart
-    fi
-    sleep "$interval"
-  done
-  pid=
-  read -r pid _ 2>/dev/null <"$WATCHER"
-  [ "${pid:-}" = "$$" ] && rm -f "$WATCHER"
-  exit 0
-fi
 
 # One start, stop or pairing at a time: two would kill each other's runtime
 # and read each other's offer. Held until this exits, and closed (9>&-) for
@@ -312,64 +258,64 @@ fi
 mkdir -p "$STATE"
 exec 9>"$STATE/lifecycle.lock"
 if ! flock -w "${ORCA_LOCK_WAIT:-300}" 9; then
-  echo "orca-serve: another orca-serve is still starting or pairing" >&2
+  echo "orca-serve: another orca-serve is still starting" >&2
   exit 1
 fi
 
-# Anything that replaces the runtime stops the watcher, which would
-# otherwise restart the replacement. Only the process it recorded: same pid,
-# same start time, and still a watcher.
-stop_watcher() {
-  local pid='' start=''
-  read -r pid start 2>/dev/null <"$WATCHER"
-  if [ -n "$pid" ] && [ "$pid" != "$$" ] && [ "$(proc_start "$pid")" = "$start" ] &&
-    tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -Eq -- '--watch-pairing|--watcher-restart'; then
-    kill "$pid" 2>/dev/null
-  fi
-  rm -f "$WATCHER"
-}
-
-# --pair desktop|mobile: a pairing offer for another client, printed to stdout
-# as one line of JSON ({"value", "qr", "note"}) and nothing else, which is what
-# Foreman's connect hook hands back. Orca only prints an offer from an
-# unsupervised start, so this restarts the runtime into pairing mode, which
-# kills running agents, and leaves a watcher to restart it supervised once the
-# offer is used. Existing pairings keep working. The offer is a bearer secret:
-# it goes to stdout only, never to stderr.
-# The watcher's restart, once it has the lock: only if nothing cancelled it
-# while it waited (a pairing or restart that got there first).
-if [ "${1:-}" = --watcher-restart ]; then
-  pid=''
-  read -r pid _ 2>/dev/null <"$WATCHER"
-  [ "$pid" = "$$" ] || exit 0
-  set -- --restart
+# A runtime that's running is on the port it was started with, unless this was
+# told one. Looking for it on another would take it for an orphan.
+if [ -z "$OWN_PORT" ] && [ -n "$(saved port)" ] && runtime_running; then
+  PORT=$(saved port)
+  export ORCA_SERVE_PORT=$PORT
 fi
 
 pair=
 case "${1:-}" in
+  # --pair desktop|mobile: a pairing offer for another client (print_offer).
+  # Starts the runtime first if nothing is serving.
   --pair)
     case "${2:-}" in
-      desktop) export ORCA_PAIRING=1; unset ORCA_MOBILE_PAIRING ;;
-      mobile) export ORCA_MOBILE_PAIRING=1; unset ORCA_PAIRING ;;
+      desktop | mobile) pair=$2 ;;
       *) echo "usage: orca-serve --pair desktop|mobile" >&2; exit 2 ;;
     esac
-    pair=$2
     # Everything but the offer goes to stderr.
     exec 3>&1 1>&2
-    stop_watcher
-    stop_runtime
-    # The last offer is in here, and it's no answer to this one.
-    rm -f "$LOG"
     ;;
-  # Restarts the runtime as below: to leave pairing mode, or take a staged
-  # update. It kills running agents. Use this rather than pkill -f over ssh,
-  # which matches and kills the ssh session's own shell, since the pattern is
-  # on its command line.
-  --restart)
-    stop_watcher
-    stop_runtime
-    ;;
+  # Restarts the runtime as below, taking a staged update. It kills running
+  # agents. Use this rather than pkill -f over ssh, which matches and kills the
+  # ssh session's own shell, since the pattern is on its command line.
+  --restart) stop_runtime ;;
 esac
+
+# The address clients reach the runtime at, advertised in pairing offers. In a
+# Foreman environment that's its tailnet name, which the overlay sets as
+# TS_HOSTNAME; if a client can't resolve short MagicDNS names, set the
+# pairingAddress option or ORCA_PAIRING_ADDRESS to the FQDN
+# (<slug>.<tailnet>.ts.net). Elsewhere 127.0.0.1, which pairs only through a
+# port forward, rather than failing the lifecycle hook.
+#
+# PAIRING_ADDRESS is what a runtime started now advertises. A restart or a
+# pairing keeps the one it was last started with, not this shell's guess.
+# OFFER_ADDRESS is what --pair's offer has: with --pair, ORCA_PAIRING_ADDRESS is
+# for that offer alone.
+PAIRING_ADDRESS=${ORCA_DEFAULT_PAIRING_ADDRESS:-${TS_HOSTNAME:-}}
+last=$(saved pairing-address)
+if [ -n "$last" ] && { [ -n "${1:-}" ] || [ -z "$PAIRING_ADDRESS" ]; }; then
+  PAIRING_ADDRESS=$last
+fi
+[ -n "$pair" ] || PAIRING_ADDRESS=${ORCA_PAIRING_ADDRESS:-$PAIRING_ADDRESS}
+if [ -z "$PAIRING_ADDRESS" ]; then
+  PAIRING_ADDRESS=127.0.0.1
+  echo "orca-serve: no pairing address (pairingAddress option, ORCA_PAIRING_ADDRESS or TS_HOSTNAME); advertising 127.0.0.1" >&2
+fi
+OFFER_ADDRESS=${ORCA_PAIRING_ADDRESS:-$PAIRING_ADDRESS}
+
+# The last thing every start does: nothing more, or the offer --pair is for.
+finish() {
+  [ -n "$pair" ] || exit 0
+  print_offer "$pair" >&3
+  exit
+}
 
 # Guard on the port rather than on a process name. postStartCommand runs on
 # every container start, and a pgrep-based check both races a process that is
@@ -381,9 +327,8 @@ esac
 # fail open silently, which would start a second runtime on every container
 # start rather than reporting a problem.
 if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
-  exec 3<&- 3>&-
   echo "orca runtime already listening on :$PORT"
-  exit 0
+  finish
 fi
 
 # A runtime that's still booting isn't listening yet: orcad takes several seconds
@@ -391,13 +336,18 @@ fi
 # second start during boot (a manual run right after postStart, say) kills it
 # and starts over.
 if runtime_running; then
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 "${ORCA_BOOT_WAIT:-30}"); do
     if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
       echo "orca runtime already listening on :$PORT"
-      exit 0
+      finish
     fi
     sleep 1
   done
+  # Asking for an offer doesn't say it may stop the agents running in it.
+  if [ -n "$pair" ]; then
+    echo "orca-serve: Orca is running but not serving on :$PORT; orca-serve --restart restarts it" >&2
+    exit 1
+  fi
 fi
 
 # Nothing is serving, so anything still running from this runtime is an orphan,
@@ -409,7 +359,6 @@ fi
 # something else by now: every launch then exits as if another runtime held the
 # profile, and the runtime never comes up. These cleanups, and moving the state
 # into the volume, are safe only because the port check above failed.
-stop_watcher
 signal_runtime 9
 place_state
 rm -f "$CFG/SingletonLock" \
@@ -429,75 +378,26 @@ bash "$here/orca-install.sh" || {
 # version they run from and orca-install.sh won't prune it from under them.
 RUNTIME=$(readlink -f "$RUNTIME_ROOT/current")
 
-# Pairing mode, or supervised. A supervised server writing to a log redacts the
-# pairing URL and QR on purpose (a log must not hold a live bearer offer), so
-# the only way to pair is a start without --supervise. That happens on its own
-# until some device has connected (every offer is in orca-devices.json, with
-# lastSeenAt 0 until it's used), or on request:
-#   ORCA_PAIRING=1         print a desktop pairing URL
-#   ORCA_MOBILE_PAIRING=1  print a mobile QR instead. It's one or the other, so
-#                          pair the desktop first. Existing pairings keep working.
-# Pairing mode doesn't restart a crashed server; the next start after a device
-# has connected is supervised.
+# Always supervised, and with no offer: --pair asks the running server for one,
+# so no start has to put a live bearer secret in the log.
 #
 # The supervisor gives up after 6 failures in 15 minutes and refuses supervised
 # starts until --force. That record is in the profile too, so it can be about a
 # previous container's runtime, which held a lock this one didn't have. Nothing
 # is running now, so this is a fresh start, and --force lets it try.
-SERVE_ARGS=(--port "$PORT" --pairing-address "$PAIRING_ADDRESS")
-if [ -n "${ORCA_MOBILE_PAIRING:-}" ]; then
-  SERVE_ARGS+=(--mobile-pairing)
-  mode=pairing
-elif [ -n "${ORCA_PAIRING:-}" ] || ! grep -Eqs '"lastSeenAt": *[1-9]' "$DEVICES"; then
-  mode=pairing
-else
-  SERVE_ARGS+=(--supervise --force)
-  mode=supervised
-fi
+SERVE_ARGS=(--port "$PORT" --pairing-address "$PAIRING_ADDRESS" --supervise --force --no-pairing)
+echo "$PAIRING_ADDRESS" >"$STATE/pairing-address"
+echo "$PORT" >"$STATE/port"
 
-# In pairing mode the log holds a live offer, so only this user reads it,
-# whatever the umask.
 (umask 077 && : >>"$LOG") && chmod 600 "$LOG"
 
 # 3>&-: under --pair, fd 3 is the caller's stdout, and a runtime holding it
 # open would keep the caller waiting for the end of the offer. 9>&-: the lock.
-setsid "$RUNTIME/bin/orca-ide" serve "${SERVE_ARGS[@]}" >"$LOG" 2>&1 </dev/null 3>&- 9>&- &
+# Orca's terminals inherit its environment, and an orca-serve in one should go
+# by what the runtime was last started with, not first.
+env -u ORCA_SERVE_PORT -u ORCA_PAIRING_ADDRESS setsid "$RUNTIME/bin/orca-ide" serve "${SERVE_ARGS[@]}" >"$LOG" 2>&1 </dev/null 3>&- 9>&- &
 server=$!
 
-echo "orca runtime $(basename "$RUNTIME") starting on :$PORT ($mode)"
-if [ -z "$pair" ]; then
-  wait_for_server "$server" "${ORCA_SERVE_WAIT:-90}" || exit 1
-  if [ "$mode" = pairing ]; then
-    echo "pairing offer will appear in $LOG; it's a bearer secret. Pair, then run orca-serve --restart"
-  fi
-  exit 0
-fi
-
-offer=
-deadline=$(( $(date +%s) + ${ORCA_PAIRING_WAIT:-120} ))
-while [ "$(date +%s)" -lt "$deadline" ]; do
-  offer=$(log_offer)
-  [ -n "$offer" ] && break
-  kill -0 "$server" 2>/dev/null || { server_died; exit 1; }
-  sleep 0.5
-done
-# Not the log's tail: in pairing mode it can hold the offer's QR code.
-if [ -z "$offer" ]; then
-  echo "orca-serve: no pairing offer after ${ORCA_PAIRING_WAIT:-120}s; see $LOG" >&2
-  exit 1
-fi
-
-device=$(offer_device "$offer")
-if [ -n "$device" ]; then
-  setsid bash "$0" --watch-pairing "$device" >/dev/null 2>&1 </dev/null 3>&- 9>&- &
-  echo "$! $(proc_start $!)" >"$WATCHER"
-else
-  echo "orca-serve: couldn't read the offer's device; run orca-serve --restart once it's paired" >&2
-fi
-
-if [ "$pair" = mobile ]; then
-  qr=true note="Scan it with the Orca app on your phone."
-else
-  qr=false note="In Orca, add a remote environment and paste this pairing code."
-fi
-printf '{"value":"%s","qr":%s,"note":"%s"}\n' "$offer" "$qr" "$note" >&3
+echo "orca runtime $(basename "$RUNTIME") starting on :$PORT"
+wait_for_server "$server" "${ORCA_SERVE_WAIT:-90}" || exit 1
+finish

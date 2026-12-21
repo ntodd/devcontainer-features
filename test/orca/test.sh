@@ -1,8 +1,7 @@
 #!/bin/bash
 # The orca feature with default options, end to end: the real download from
-# GitHub, state in the feature's volume, pairing mode on a fresh profile,
-# supervised mode once a device has connected, recovery after orcad is killed,
-# and --restart. scripts/test-compose.sh covers a rebuild.
+# GitHub, state in the feature's volume, recovery after orcad is killed,
+# --restart, and pairing a client. scripts/test-compose.sh covers a rebuild.
 #
 #   devcontainer features test --features orca --skip-scenarios \
 #     --base-image mcr.microsoft.com/devcontainers/base:debian .
@@ -38,7 +37,7 @@ check "runtime is serving" up
 check "latest release is installed" bash -c "[ -x '$RR/current/bin/orca-ide' ]"
 check "orca CLI on PATH runs the installed version" bash -c \
   '[ "$(orca --version 2>/dev/null | head -1)" = "$(basename "$(readlink '"$RR"'/current)")" ]'
-check "fresh profile starts in pairing mode" grep -q '^Pairing URL: orca://pair' "$LOG"
+check "the log holds no pairing offer" bash -c "! grep -q 'orca://pair' '$LOG'"
 check "Orca's state is in the volume, private to the user" bash -c '
   v=/var/lib/orca-feature/$(id -un)
   [ "$(stat -c %a "$v")" = 700 ] &&
@@ -47,15 +46,13 @@ check "Orca's state is in the volume, private to the user" bash -c '
     [ "$(readlink -f ~/.local/share/orca-runtime)" = "$v/runtime" ] &&
     [ "$(readlink -f ~/orca/workspaces)" = "$v/workspaces" ]'
 
-# Pretend the desktop has paired, then restart: now supervised.
-sed -i -E 's/"lastSeenAt": *0/"lastSeenAt":1792252400000/' "$HOME/.config/orca/orca-devices.json"
 orca-serve --restart
 # A second start while that one is still booting (orcad takes seconds to bind)
 # must wait for it, not kill it as an orphan and start over.
 booting=$(orca-serve 2>&1)
 check "a start during boot leaves the booting runtime alone" bash -c "[[ '$booting' == *'already listening'* ]]"
 up
-check "restart after pairing is supervised" grep -q 'hidden because this supervised server' "$LOG"
+check "it's serving again after a restart" up
 
 # Kill orcad (the process holding the port); the supervisor brings it back.
 orcad=$(awk -F'[:,]' '/"pid"/ { print $2; exit }' "$HOME/.config/orca/orcad.lock")
@@ -70,33 +67,31 @@ check "supervisor restarts a killed orcad" bash -c "
 check "orcad came back as a new process" bash -c \
   "new=\$(awk -F'[:,]' '/\"pid\"/ { print \$2; exit }' '$HOME/.config/orca/orcad.lock'); [ \"\$new\" != '$orcad' ]"
 
-# Foreman's connect hook: an offer for another desktop, a real client pairing
-# with it, and the runtime back to supervised once it has.
+# Foreman's connect hook: an offer from the running server, and a real client
+# pairing with it, while a terminal runs undisturbed.
 HOOK=/usr/local/share/foreman/connect.d/orca
+pid() { awk -F'[:,]' '/"pid"/ { print $2; exit }' "$HOME/.config/orca/orcad.lock"; }
 check "connect hook is installed" test -x "$HOOK"
 check "connect hook lists its actions" bash -c "$HOOK describe | grep -q '\"id\":\"desktop\"'"
-offer=$(timeout 300 "$HOOK" run desktop 2>/dev/null)
+orca repo add --path /tmp --kind folder >/dev/null 2>&1
+orca terminal create --worktree path:/tmp --command "sleep 7777" >/dev/null 2>&1
+for _ in $(seq 1 30); do pgrep -f 'sleep 7777' >/dev/null && break; sleep 1; done
+running=$(pgrep -x -f 'sleep 7777') before=$(pid)
+check "a terminal is running" test -n "$running"
+offer=$(timeout 60 "$HOOK" run desktop 2>/dev/null)
 code=$(printf '%s' "$offer" | grep -o 'orca://pair?code=[A-Za-z0-9_=-]*')
 check "connect hook prints a desktop offer" bash -c "[ -n '$code' ]"
-check "the runtime is in pairing mode for it" bash -c "! grep -q 'hidden because this supervised server' '$LOG'"
+check "and one for a phone" bash -c "timeout 60 $HOOK run mobile 2>/dev/null | grep -q '\"value\":\"orca://pair.*\"qr\":true'"
 client=$(mktemp -d)
 check "a client pairs with the offer" bash -c \
   "HOME='$client' orca environment add --name self --pairing-code '$code' >/dev/null 2>&1"
-# `environment add` only saves it; the desktop app connects straight away,
-# and this stands in for that. Not checked: the runtime restarts once the
-# offer is used, and this can race it.
-HOME=$client orca status --environment self >/dev/null 2>&1
-check "the runtime goes back to supervised once it's used" bash -c "
-  for _ in \$(seq 1 90); do
-    grep -q 'hidden because this supervised server' '$LOG' && exit 0
-    sleep 1
-  done
-  exit 1"
-check "the client reconnects to the supervised runtime" bash -c "
+check "and connects" bash -c "
   for _ in \$(seq 1 60); do
-    HOME='$client' orca status --environment self 2>/dev/null | grep -q 'ConnectionState: connected' && exit 0
+    HOME='$client' orca status --environment self 2>/dev/null | grep -qi 'ConnectionState: connected' && exit 0
     sleep 1
   done
   exit 1"
+check "the server never restarted" test "$(pid)" = "$before"
+check "the terminal never stopped" test "$(pgrep -x -f 'sleep 7777')" = "$running"
 
 reportResults

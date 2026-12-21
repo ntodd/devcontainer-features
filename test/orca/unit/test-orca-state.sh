@@ -24,8 +24,6 @@ export HOME="$W/home"
 export ORCA_STATE_VOLUME="$W/vol"
 export ORCA_SERVE_PORT=47126
 export ORCA_PAIRING_ADDRESS=env-1
-export ORCA_PAIRING_WAIT=10
-export ORCA_PAIRING_WATCH_INTERVAL=0.2
 unset ORCA_RUNTIME_ROOT ORCA_USER_DATA_PATH
 USER_NAME=$(id -un)
 VOL="$ORCA_STATE_VOLUME"
@@ -63,25 +61,21 @@ fi
 EOF
 
 # A runtime that, like Orca, keeps its profile in ORCA_USER_DATA_PATH (else
-# ~/.config/orca) and its credential key in ~/.orca whatever that is, makes an
-# E2EE keypair once, and, unsupervised, prints an offer for a new device.
+# ~/.config/orca) and its credential key in ~/.orca whatever that is, and makes
+# an E2EE keypair once. `pair` answers from the profile it's told to use.
 cat >"$W/AppRun" <<EOF
 #!/bin/sh
 cfg=\${ORCA_USER_DATA_PATH:-\$HOME/.config/orca}
+if [ "\$1" = pair ]; then
+  echo "\$cfg" >"$W/pair.cfg"
+  echo '{"result": {"pairingUrl": "orca://pair?code=abc"}}'
+  exit 0
+fi
 echo "\$*" >>"$ARGS"
 echo "\${ORCA_USER_DATA_PATH:-}" >"$SEEN"
 mkdir -p "\$cfg" "\$HOME/.orca"
 [ -e "\$cfg/orca-e2ee-keypair.json" ] || echo "key-\$\$" >"\$cfg/orca-e2ee-keypair.json"
 [ -e "\$HOME/.orca/orcad-secret-store-x.json" ] || echo "seal-\$\$" >"\$HOME/.orca/orcad-secret-store-x.json"
-case "\$*" in
-  *--supervise*) echo "Pairing URL: hidden because this supervised server is not writing to a terminal." ;;
-  *)
-    id="dev-\$\$"
-    printf '[{"deviceId": "%s", "lastSeenAt": 0}]\n' "\$id" >"\$cfg/orca-devices.json"
-    code=\$(printf '{"v":2,"pairedDeviceId":"%s"}' "\$id" | base64 -w0 | tr '+/' '-_' | tr -d '=')
-    echo "Pairing URL: orca://pair?code=\$code"
-    ;;
-esac
 exec python3 -c "import socket,sys,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)" "$ORCA_SERVE_PORT" "\$0"
@@ -116,7 +110,6 @@ started_with() { [ -s "$ARGS" ] && tail -n 1 "$ARGS" | grep -q -- "$1"; }
 links_to() { [ -L "$1" ] && [ "$(readlink -f "$1")" = "$(readlink -f "$2")" ]; }
 mode() { stat -c %a "$1"; }
 downloads() { grep -c '^download' "$INSTALLS" 2>/dev/null || true; }
-pair_used() { sed -i -E 's/"lastSeenAt": *0/"lastSeenAt": 1793035544560/' "$1/orca-devices.json"; }
 eventually() {
   for _ in $(seq 1 50); do eval "$1" && return 0; sleep 0.2; done
   return 1
@@ -134,7 +127,7 @@ check "volume: the credential directory is there" '[ -s "$PRIV/data/orcad-secret
 check "volume: the runtime is installed there" '[ -x "$PRIV/runtime/current/bin/orca-ide" ]'
 check "volume: HOME's paths link to it" \
   'links_to "$HOME/.config/orca" "$PRIV/config" && links_to "$HOME/.orca" "$PRIV/data" && links_to "$HOME/.local/share/orca-runtime" "$PRIV/runtime"'
-check "volume: a fresh profile pairs" '! started_with --supervise'
+check "volume: a fresh profile starts supervised" 'started_with --supervise'
 check "volume: Orca's worktree directory is there, private, linked from HOME" \
   'links_to "$WS" "$PRIV/workspaces" && [ "$(mode "$PRIV/workspaces")" = 700 ]'
 key=$(cat "$PRIV/config/orca-e2ee-keypair.json")
@@ -145,7 +138,6 @@ mkdir -p "$WS/repo/task" && echo wip >"$WS/repo/task/file"
 # 2. A rebuild once a device has paired: same keypair, same credential key, a
 #    supervised start, and no second download. What the old runtime left in the
 #    profile is cleared, as it is from HOME.
-pair_used "$PRIV/config"
 rebuild
 echo '{"pid":3835}' >"$PRIV/config/orcad.lock"
 : >"$PRIV/config/SingletonLock"
@@ -160,13 +152,10 @@ check "rebuild: clears the old runtime's lock files" '[ ! -e "$PRIV/config/orcad
 check "rebuild: worktrees are still at the path Orca knows them by" \
   'links_to "$WS" "$PRIV/workspaces" && [ "$(cat "$WS/repo/task/file")" = wip ]'
 
-# 3. Pairing another client still works, and the offer's device is recorded
-#    in the volume, where the watcher looks for it.
+# 3. Pairing another client asks the server running on the volume's profile.
 run --pair desktop
 check "pair: prints an offer" 'tail -n 1 "$W/out" | grep -q "^{\"value\":\"orca://pair?code="'
-check "pair: the offer's device is in the volume's profile" 'grep -q "\"lastSeenAt\": 0" "$PRIV/config/orca-devices.json"'
-pair_used "$PRIV/config"
-check "pair: once used, the runtime goes back to supervised" 'eventually "started_with --supervise"'
+check "pair: from the volume's profile" '[ "$(readlink -f "$(cat "$W/pair.cfg")")" = "$(readlink -f "$PRIV/config")" ]'
 
 # 4. An existing install whose HOME was a volume: its paired profile,
 #    credentials and runtime move into the new volume once, and only the
@@ -305,6 +294,15 @@ check "orphans: the runtime's processes are killed" 'eventually "! kill -0 $o2 2
 wait $o1 $o2 $o3 2>/dev/null
 
 pkill -f -- "$W/" 2>/dev/null
+
+# A volume given by hand, in a shell that doesn't know about it: the server
+# that's running from it is still found.
+fresh; run
+server=$(pgrep -f -- "$PRIV/runtime/" | head -1)
+env -u ORCA_STATE_VOLUME -u ORCA_SERVE_PORT bash "$W/bin/orca-serve.sh" --pair desktop >"$W/out" 2>&1
+check "found from a shell without ORCA_STATE_VOLUME" \
+  'grep -q "orca://pair" "$W/out" && [ -n "$server" ] && kill -0 "$server" && [ "$(wc -l <"$ARGS")" = 1 ]'
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

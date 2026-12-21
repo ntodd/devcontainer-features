@@ -11,7 +11,8 @@ feature's `postStartCommand`):
    server build (x64 and arm64), which has its own Node and no desktop app:
    about 180 MB, and no X or GTK libraries in the image. Releases have one
    since 1.4.256, so that's the oldest version you can pin.
-2. Starts `orca serve`, in pairing mode or supervised (see Pairing).
+2. Starts `orca serve --supervise`, which restarts the server if it dies, and
+   waits until it's serving.
 
 Updates only take effect while nothing is serving. One found while the runtime
 is up is staged and taken on the next start, so the server and the CLI agents
@@ -38,11 +39,6 @@ The feature also:
 
 ## Pairing
 
-A supervised server writing to a log redacts the pairing URL on purpose, so a
-log never holds a live bearer offer. `orca-serve` therefore starts in **pairing
-mode** (unsupervised, offer in `~/orca-serve.log`) until some device has
-connected, and supervised on every start after that.
-
 In a Foreman environment, the environment's page has **Pair a desktop** and
 **Pair a phone** buttons (see below). Elsewhere, ask for an offer over SSH:
 
@@ -51,21 +47,26 @@ code=$(ssh <user>@<host> orca-serve --pair desktop | grep -o 'orca://pair?code=[
 orca environment add --name <name> --pairing-code "$code"
 ```
 
-`orca-serve --pair desktop|mobile` restarts the runtime into pairing mode, which
-stops its running agents, and prints the offer as one line of JSON on stdout
+`orca-serve --pair desktop|mobile` asks the running server for an offer
+(`orca pair`) and prints it as one line of JSON on stdout
 (`{"value": "orca://pair?code=…", "qr": false, "note": "…"}`; `qr` is true for
-a phone, whose app scans the same URL as a QR code). Existing pairings keep
-working, and paired clients reconnect. It leaves a watcher behind that restarts
-the runtime supervised as soon as the offer is used, since pairing mode doesn't
-restart a crashed server. An offer that's never used leaves the runtime in
-pairing mode until it next restarts: the watcher gives up after 15 minutes
-(`ORCA_PAIRING_WATCH_SECONDS`) rather than kill agents started since. Until an
-offer is used, asking again gets the same one, so unused offers don't pile up.
+a phone, whose app scans the same URL as a QR code). Nothing restarts: agents,
+terminals and paired clients carry on. If nothing is serving, it starts the
+runtime first. An offer that hasn't been used is the same one next time.
 
-The code is a bearer secret. `--pair` prints it to stdout only; the runtime
-also writes it to `~/orca-serve.log` (mode 0600) while in pairing mode. One
-`orca-serve` start, restart or pairing runs at a time, and a restart by hand
-cancels a pending watcher.
+Offers name the address the runtime started with, so this works from an SSH
+session, which doesn't have the container's `TS_HOSTNAME`.
+`ORCA_PAIRING_ADDRESS` puts another one in a single offer.
+
+The code is a bearer secret. `--pair` prints it to stdout only, and it's never
+in `~/orca-serve.log`.
+
+To see or remove paired clients, use Orca's CLI in the container:
+
+```bash
+orca pair devices
+orca pair revoke <id>
+```
 
 ### Foreman
 
@@ -115,8 +116,7 @@ keeps. A host override is used as it is, and survives a rebuild only if it
 points into a volume.
 
 After a rebuild a paired client reconnects without pairing again, and its
-repos, sessions and worktrees are still there. A device has connected, so the runtime
-starts supervised and prints no offer; `orca-serve --pair` makes one as usual.
+repos, sessions and worktrees are still there.
 Rebuilding keeps the volume; removing the environment (`docker compose down
 -v`, or destroying it in Foreman) removes it.
 
@@ -157,9 +157,8 @@ Environment variables override the options at runtime:
 |---|---|
 | `ORCA_VERSION` | Version to run (empty or `latest` tracks the latest release) |
 | `ORCA_SERVE_PORT` | Port |
-| `ORCA_PAIRING_ADDRESS` | Advertised address |
+| `ORCA_PAIRING_ADDRESS` | Address in pairing offers |
 | `ORCA_ALLOW_DOWNGRADE=1` | Allow moving to an older version |
-| `ORCA_PAIRING=1` / `ORCA_MOBILE_PAIRING=1` | Start in pairing mode |
 | `ORCA_STATE_VOLUME` | Where the state volume is mounted; empty keeps Orca's state in `$HOME` |
 
 ## Foreman environments
