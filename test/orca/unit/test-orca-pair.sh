@@ -30,7 +30,15 @@ mkdir -p "$HOME"
 # An orca-ide that serves, and makes offers for the server that's up, like the
 # real one. An unused offer is the same one each time. FAKE_PAIR: "refuse" is
 # an error from Orca, "garbage" isn't an answer at all.
-mkdir -p "$ORCA_RUNTIME_ROOT/1.0.0/bin"
+mkdir -p "$ORCA_RUNTIME_ROOT/1.0.0/bin" "$ORCA_RUNTIME_ROOT/1.0.0/orcad"
+cat >"$ORCA_RUNTIME_ROOT/1.0.0/orcad/orcad-server.js" <<'PY'
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen()
+time.sleep(120)
+PY
 cat >"$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide" <<EOF
 #!/bin/bash
 [ -z "\${ORCA_ENVIRONMENT:-}\${ORCA_PAIRING_CODE:-}" ] || { echo '{"error": {"message": "not this server"}}'; exit 1; }
@@ -39,9 +47,7 @@ case "\$1" in
     echo "\$*" >>"$SERVES"
     echo "\${ORCA_SERVE_PORT:-none} \${ORCA_PAIRING_ADDRESS:-none}" >"$W/serve.env"
     [ -z "\${FAKE_EXIT:-}" ] || { echo "boot failed"; exit 1; }
-    exec python3 -c "import socket,sys,time
-s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(120)" "\$3" "\$0" ;;
+    exec -a "$ORCA_RUNTIME_ROOT/1.0.0/node" python3 "$ORCA_RUNTIME_ROOT/1.0.0/orcad/orcad-server.js" "\$3" ;;
   pair)
     echo "\$*" >>"$PAIRS"
     scope=runtime
@@ -69,7 +75,7 @@ check() {
 serve() { bash "$W/bin/orca-serve.sh" "$@" >"$W/out" 2>"$W/err"; echo $? >"$W/rc"; }
 rc() { cat "$W/rc"; }
 json() { tail -n 1 "$W/out"; }
-server() { pgrep -f -- "$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide\$"; }
+server() { pgrep -f -- "$ORCA_RUNTIME_ROOT/1.0.0/orcad/orcad-server.js"; }
 starts() { grep -c . "$SERVES" 2>/dev/null || true; }
 stop_all() { pkill -9 -f -- "$ORCA_RUNTIME_ROOT/" 2>/dev/null; sleep 0.3; rm -f "$SERVES" "$PAIRS"; }
 

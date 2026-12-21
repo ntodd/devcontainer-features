@@ -30,6 +30,8 @@ set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 # shellcheck source=/dev/null
 [ -r "$here/options" ] && . "$here/options"
+# In its terminals, Orca sets ORCA_VERSION to its own build (0.1.0+<hash>).
+case ${ORCA_VERSION:-} in *+*) ORCA_VERSION= ;; esac
 ORCA_VERSION="${ORCA_VERSION:-${ORCA_DEFAULT_VERSION:-}}"
 [ "$ORCA_VERSION" = latest ] && ORCA_VERSION=
 

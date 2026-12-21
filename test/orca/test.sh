@@ -94,4 +94,22 @@ check "and connects" bash -c "
 check "the server never restarted" test "$(pid)" = "$before"
 check "the terminal never stopped" test "$(pgrep -x -f 'sleep 7777')" = "$running"
 
+# A restart replaces the server and leaves the terminal alone.
+orca-serve --restart
+check "restart: the server is a new process" bash -c "[ -n '$(pid)' ] && [ '$(pid)' != '$before' ]"
+check "restart: the terminal is still running" test "$(pgrep -x -f 'sleep 7777')" = "$running"
+check "restart: and Orca still has it" bash -c "
+  for _ in \$(seq 1 30); do
+    orca terminal list 2>/dev/null | grep -q '^term_.* connected ' && exit 0
+    sleep 1
+  done
+  exit 1"
+# From a terminal, which it stops along with the rest.
+before=$(pid)
+orca terminal create --worktree path:/tmp --command "orca-serve --restart --all" >/dev/null 2>&1
+for _ in $(seq 1 90); do [ -n "$(pid)" ] && [ "$(pid)" != "$before" ] && up && break; sleep 1; done
+check "restart --all: replaces the server, run from one of its terminals" bash -c "[ -n '$(pid)' ] && [ '$(pid)' != '$before' ]"
+check "restart --all: the terminal is gone" bash -c "! pgrep -x -f 'sleep 7777'"
+check "restart --all: it's serving again" up
+
 reportResults

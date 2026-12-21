@@ -24,6 +24,14 @@
 # X server or session bus.
 set -uo pipefail
 
+# A restart runs in a session of its own, so it finishes even when what asked
+# for it is a terminal that it stops.
+if [ "${1:-}" = --restart ] && [ -z "${ORCA_SERVE_DETACHED:-}" ]; then
+  ORCA_SERVE_DETACHED=1 setsid -w bash "$0" "$@" </dev/null
+  exit
+fi
+unset ORCA_SERVE_DETACHED
+
 # The feature's options (written by install.sh next to this script) are the
 # defaults; environment variables override them. Exported so orca-install.sh,
 # run below, checks the same port and installs the same version.
@@ -32,7 +40,6 @@ here=$(dirname "$(readlink -f "$0")")
 [ -r "$here/options" ] && . "$here/options"
 OWN_PORT=${ORCA_SERVE_PORT:-}
 export ORCA_SERVE_PORT="${ORCA_SERVE_PORT:-${ORCA_DEFAULT_PORT:-6768}}"
-export ORCA_VERSION="${ORCA_VERSION:-${ORCA_DEFAULT_VERSION:-}}"
 PORT=$ORCA_SERVE_PORT
 
 # Orca runs on a Node of its own, which can't load what a repo's NODE_OPTIONS
@@ -46,6 +53,15 @@ fi
 # SSH session gets neither TS_HOSTNAME nor an ORCA_* set on the container.
 STATE="$HOME/.local/state/orca-feature"
 saved() { cat "$STATE/$1" 2>/dev/null; }
+
+# The version to run. In its terminals Orca sets ORCA_VERSION to its own build
+# (0.1.0+<hash>), so there, and for a restart or a pairing from a shell without
+# one, it's what the runtime was last started with.
+case ${ORCA_VERSION:-}${1:+ $1} in
+  *+* | " "*) ORCA_VERSION=$(saved version) ;;
+esac
+VERSION=${ORCA_VERSION:-}
+export ORCA_VERSION="${VERSION:-${ORCA_DEFAULT_VERSION:-}}"
 
 # Orca's state: its profile (~/.config/orca: the E2EE keypair, paired devices,
 # repos, sessions), its credential directory (~/.orca), the runtime install,
@@ -73,13 +89,14 @@ if [ -n "$STATE_VOLUME" ] && [ -d "$STATE_VOLUME" ]; then
 fi
 LOG="$HOME/orca-serve.log"
 
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+
 # What a runtime of this environment runs from, wherever its state is or was:
 # the runtime install, and two places in the profile: .orca-remote, where an
 # update started from a client puts the server it switches to, and
 # orcad-artifacts, where the AppImage put the orcad it deployed. Orca is given
 # the volume's paths as they are, so its processes name them, not the links in
-# HOME. Matched on paths rather than process names, so nothing else named
-# orca-ide is caught.
+# HOME.
 runtime_paths() {
   local cfg
   printf '%s\n' "$RUNTIME_ROOT/" "$HOME_RUNTIME/" "$(readlink -m "$HOME_RUNTIME")/" ${PRIVATE:+"$PRIVATE/runtime/"}
@@ -88,28 +105,67 @@ runtime_paths() {
   done
 }
 
-signal_runtime() {
-  local path
-  while IFS= read -r path; do
-    pkill "-$1" -f -- "$path" 2>/dev/null
-  done < <(runtime_paths | sort -u)
-  return 0
+# The pids of this environment's runtime processes, or only those of the kinds
+# given: the programs that are in a runtime themselves. One that merely names a
+# runtime, such as the shell of an ssh session, isn't one. A server is
+# made of a supervisor and orcad. The others outlive it on purpose: the daemon
+# and terminal host (daemon-entry.js, orca-terminal-host), which hold the
+# terminals and the agents in them, and the CLI those agents call.
+runtime_pids() {
+  local proc path kind i paths argv
+  mapfile -t paths < <(runtime_paths | sort -u)
+  in_runtime() {
+    for path in "${paths[@]}"; do
+      [[ $1 == "$path"* ]] && return 0
+    done
+    return 1
+  }
+  for proc in /proc/[0-9]*; do
+    argv=()
+    { mapfile -d '' -t argv <"$proc/cmdline"; } 2>/dev/null
+    in_runtime "${argv[0]:-}" || continue
+    # The script Node runs is its first argument in a runtime, after any flags.
+    kind=other
+    for ((i = 1; i < ${#argv[@]}; i++)); do
+      in_runtime "${argv[i]}" || continue
+      case "${argv[i]} ${argv[i + 1]:-}" in
+        */orcad.js\ * | */orcad-server.js\ *) kind=orcad ;;
+        */out/cli/index.js\ serve) kind=supervisor ;;
+      esac
+      break
+    done
+    case " ${*:-$kind} " in *" $kind "*) echo "${proc#/proc/}" ;; esac
+  done
 }
 
-runtime_running() {
-  local path
-  while IFS= read -r path; do
-    pgrep -f -- "$path" >/dev/null && return 0
-  done < <(runtime_paths | sort -u)
-  return 1
+# signal_runtime <signal> [kinds]
+signal_runtime() { runtime_pids "${@:2}" | xargs -r kill "-$1" 2>/dev/null; }
+
+runtime_running() { [ -n "$(runtime_pids "$@")" ]; }
+
+server_running() { runtime_running supervisor orcad; }
+
+# Stops the server and leaves the terminals: the next server takes them over,
+# from an older version too. TERM first, so orcad releases its instance lock
+# cleanly, and to the supervisor only, which stops orcad itself. orcad gets one
+# if it has no supervisor.
+stop_server() {
+  signal_runtime TERM supervisor
+  sleep 0.5
+  for _ in $(seq 1 30); do
+    server_running || return 0
+    runtime_running supervisor || signal_runtime TERM orcad
+    sleep 0.5
+  done
+  signal_runtime 9 supervisor orcad
+  sleep 1
 }
 
-# Stops this environment's runtime. TERM first so orcad releases its instance
-# lock cleanly.
+# Stops everything that runs from a runtime, terminals included.
 stop_runtime() {
   signal_runtime TERM
   for _ in $(seq 1 15); do
-    (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || break
+    port_open || break
     sleep 1
   done
   signal_runtime 9
@@ -170,10 +226,14 @@ into_volume() {
 }
 
 # Keeps Orca's state in the volume when it can, else in HOME, saying so once.
-# Only while nothing runs from it: it moves directories.
+# It moves directories, so with terminals running ($keep) state that isn't in
+# place yet stays where they have it until a start without any.
 place_state() {
   local why path
   [ -n "$STATE_VOLUME" ] || return 0
+  if [ -n "$keep" ] && [ "$(readlink "$HOME_CFG")" != "$PRIVATE/config" ]; then
+    return 0
+  fi
   why=$(volume_problem)
   if [ -n "$why" ]; then
     echo "orca-serve: keeping Orca's state in $HOME, which a rebuild discards: $why" >&2
@@ -217,7 +277,7 @@ server_died() {
 # One that isn't up by then is left alone: it may only be slow.
 wait_for_server() {
   local deadline=$(( $(date +%s) + $2 ))
-  while ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; do
+  while ! port_open; do
     kill -0 "$1" 2>/dev/null || { server_died; return 1; }
     if [ "$(date +%s)" -ge "$deadline" ]; then
       echo "orca-serve: the runtime isn't serving on :$PORT after ${2}s; see $LOG" >&2
@@ -263,10 +323,15 @@ if ! flock -w "${ORCA_LOCK_WAIT:-300}" 9; then
 fi
 
 # A runtime that's running is on the port it was started with, unless this was
-# told one. Looking for it on another would take it for an orphan.
-if [ -z "$OWN_PORT" ] && [ -n "$(saved port)" ] && runtime_running; then
+# told one. Looking for it on another would take it for an orphan. A restart or
+# a pairing goes back to that port even if nothing is running.
+if [ -z "$OWN_PORT" ] && [ -n "$(saved port)" ] && { [ -n "${1:-}" ] || runtime_running; }; then
   PORT=$(saved port)
   export ORCA_SERVE_PORT=$PORT
+fi
+if ! [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ]; then
+  echo "orca-serve: $PORT isn't a port" >&2
+  exit 2
 fi
 
 pair=
@@ -281,10 +346,28 @@ case "${1:-}" in
     # Everything but the offer goes to stderr.
     exec 3>&1 1>&2
     ;;
-  # Restarts the runtime as below, taking a staged update. It kills running
-  # agents. Use this rather than pkill -f over ssh, which matches and kills the
-  # ssh session's own shell, since the pattern is on its command line.
-  --restart) stop_runtime ;;
+  # Restarts the server as below, taking a staged update. Terminals and the
+  # agents in them keep running; with --all they're stopped too. Use this
+  # rather than pkill -f over ssh, which matches and kills the ssh session's
+  # own shell, since the pattern is on its command line.
+  --restart)
+    if [ "$PORT" != "$(saved port)" ] && [ -n "$(saved port)" ] && runtime_running && port_open; then
+      echo "orca-serve: something else is listening on :$PORT, so Orca can't move there" >&2
+      exit 1
+    fi
+    if [ "${2:-}" != --all ] && port_open && ! runtime_running orcad; then
+      # Orca's server died and something else has its port, or a later Orca
+      # names its server's processes differently.
+      echo "orca-serve: what's listening on :$PORT isn't an Orca server this can restart, so nothing was stopped; orca-serve --restart --all stops all of Orca, terminals included" >&2
+      exit 1
+    fi
+    stop_server
+    [ "${2:-}" != --all ] || stop_runtime
+    if port_open; then
+      echo "orca-serve: something else is listening on :$PORT, so Orca can't start" >&2
+      exit 1
+    fi
+    ;;
 esac
 
 # The address clients reach the runtime at, advertised in pairing offers. In a
@@ -326,18 +409,18 @@ finish() {
 # bases often lack iproute2), and a missing tool makes the check
 # fail open silently, which would start a second runtime on every container
 # start rather than reporting a problem.
-if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+if port_open; then
   echo "orca runtime already listening on :$PORT"
   finish
 fi
 
-# A runtime that's still booting isn't listening yet: orcad takes several seconds
-# to bind. If one exists, give it time before treating it as an orphan, or a
-# second start during boot (a manual run right after postStart, say) kills it
-# and starts over.
-if runtime_running; then
+# A server that's still booting isn't listening yet: orcad takes several seconds
+# to bind. If there is one, give it time before replacing it, or a second start
+# during boot (a manual run right after postStart, say) kills it and starts
+# over.
+if server_running; then
   for _ in $(seq 1 "${ORCA_BOOT_WAIT:-30}"); do
-    if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+    if port_open; then
       echo "orca runtime already listening on :$PORT"
       finish
     fi
@@ -348,19 +431,23 @@ if runtime_running; then
     echo "orca-serve: Orca is running but not serving on :$PORT; orca-serve --restart restarts it" >&2
     exit 1
   fi
+  stop_server
 fi
 
-# Nothing is serving, so anything still running from this runtime is an orphan,
-# and every lock and socket a runtime keeps in the profile is stale: the
-# Singleton* files, orcad's lock and its o-*.sock sockets. The profile is in
-# the feature's volume (or a HOME that is one), so they outlive the container
-# that wrote them. A rebuilt container shares the host's kernel, so orcad's
-# lock even has the right boot id, and the dead process's pid can belong to
-# something else by now: every launch then exits as if another runtime held the
-# profile, and the runtime never comes up. These cleanups, and moving the state
-# into the volume, are safe only because the port check above failed.
-signal_runtime 9
+# No server is running. Terminals may be: after a restart, or a server that died
+# for good. The next server takes them over.
+keep=
+runtime_running && keep=1
 place_state
+
+# Every lock and socket a server keeps in the profile is stale: the Singleton*
+# files, orcad's lock and its o-*.sock sockets. The profile is in the feature's
+# volume (or a HOME that is one), so they outlive the container that wrote them.
+# A rebuilt container shares the host's kernel, so orcad's lock even has the
+# right boot id, and the dead process's pid can belong to something else by now:
+# every launch then exits as if another server held the profile, and the server
+# never comes up. This, and moving the state into the volume, is safe only
+# because of the checks above.
 rm -f "$CFG/SingletonLock" \
       "$CFG/SingletonSocket" \
       "$CFG/SingletonCookie" \
@@ -388,6 +475,7 @@ RUNTIME=$(readlink -f "$RUNTIME_ROOT/current")
 SERVE_ARGS=(--port "$PORT" --pairing-address "$PAIRING_ADDRESS" --supervise --force --no-pairing)
 echo "$PAIRING_ADDRESS" >"$STATE/pairing-address"
 echo "$PORT" >"$STATE/port"
+echo "$VERSION" >"$STATE/version"
 
 (umask 077 && : >>"$LOG") && chmod 600 "$LOG"
 
