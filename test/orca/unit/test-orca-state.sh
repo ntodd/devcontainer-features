@@ -7,6 +7,8 @@
 # whose HOME isn't a volume does. Against a fake runtime, a stubbed
 # orca-install.sh and a stubbed mountpoint. Linux only, like the script:
 #
+# Needs python3.
+#
 #   bash test/orca/unit/test-orca-state.sh
 set -u
 
@@ -80,7 +82,9 @@ case "\$*" in
     echo "Pairing URL: orca://pair?code=\$code"
     ;;
 esac
-exec sleep 60
+exec python3 -c "import socket,sys,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)" "$ORCA_SERVE_PORT" "\$0"
 EOF
 chmod +x "$W/AppRun"
 
