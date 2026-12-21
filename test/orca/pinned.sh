@@ -17,7 +17,7 @@ up() {
 
 (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || orca-serve
 check "serves on the port option" up
-check "installs the pinned version" bash -c "[ \"\$(basename \"\$(readlink '$RR/current')\")\" = 1.4.229 ]"
+check "installs the pinned version" bash -c "[ \"\$(basename \"\$(readlink '$RR/current')\")\" = 1.4.300 ]"
 check "advertises the pairing address option" bash -c \
   "grep -o 'orca://pair?code=[^ ]*' ~/orca-serve.log | head -1 | sed 's/.*code=//' | tr '_-' '/+' |
    { read -r c; while [ \$(( \${#c} % 4 )) -ne 0 ]; do c=\"\$c=\"; done; printf '%s' \"\$c\"; } |

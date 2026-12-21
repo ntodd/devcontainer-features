@@ -31,8 +31,8 @@ mkdir -p "$CFG"
 # offer to orca-devices.json and prints its pairing URL unless supervised.
 # The code is base64url JSON naming the offer's device. FAKE_DELAY holds the
 # offer back; FAKE_SILENT never prints one.
-mkdir -p "$ORCA_RUNTIME_ROOT/1.0.0"
-cat >"$ORCA_RUNTIME_ROOT/1.0.0/AppRun" <<EOF
+mkdir -p "$ORCA_RUNTIME_ROOT/1.0.0/bin"
+cat >"$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide" <<EOF
 #!/bin/sh
 echo "\$*" >>"$ARGS"
 case "\$*" in
@@ -58,7 +58,7 @@ exec python3 -c "import socket,sys,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)" "$ORCA_SERVE_PORT" "$ORCA_RUNTIME_ROOT/"
 EOF
-chmod +x "$ORCA_RUNTIME_ROOT/1.0.0/AppRun"
+chmod +x "$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide"
 ln -sfn "$ORCA_RUNTIME_ROOT/1.0.0" "$ORCA_RUNTIME_ROOT/current"
 
 pass=0 fail=0

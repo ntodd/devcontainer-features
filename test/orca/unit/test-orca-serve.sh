@@ -30,10 +30,11 @@ ARGS="$W/apprun.args"
 # A runtime that records how it was started, then listens on its port. Like
 # the real one, it refuses flags it doesn't know. FAKE_BOOT: "exit" dies before
 # listening, "hang" never listens.
-mkdir -p "$ORCA_RUNTIME_ROOT/1.0.0"
-cat >"$ORCA_RUNTIME_ROOT/1.0.0/AppRun" <<EOF
+mkdir -p "$ORCA_RUNTIME_ROOT/1.0.0/bin"
+cat >"$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide" <<EOF
 #!/bin/bash
 echo "\$*" >"$ARGS"
+echo "\${NODE_OPTIONS:-none} \${ORCA_NODE_OPTIONS:-none}" >"$ARGS.node"
 [ "\$1" = serve ] && shift
 port=
 while [ \$# -gt 0 ]; do
@@ -57,7 +58,7 @@ exec python3 -c "import socket,sys,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(120)" "\$port" "$ORCA_RUNTIME_ROOT/1.0.0/"
 EOF
-chmod +x "$ORCA_RUNTIME_ROOT/1.0.0/AppRun"
+chmod +x "$ORCA_RUNTIME_ROOT/1.0.0/bin/orca-ide"
 ln -sfn "$ORCA_RUNTIME_ROOT/1.0.0" "$ORCA_RUNTIME_ROOT/current"
 
 pass=0 fail=0
@@ -140,6 +141,12 @@ check "but not an offer from the log" '! grep -Eq "LIVEOFFER|QRSECRET" "$W/out"'
 FAKE_BOOT=hang ORCA_SERVE_WAIT=2 run
 check "a runtime that doesn't listen in time is a failure" '[ "$(rc)" != 0 ] && grep -q "after 2s" "$W/out"'
 check "and is left to finish booting" 'pgrep -f -- "$ORCA_RUNTIME_ROOT/" >/dev/null'
+
+stop_fake
+
+# 7. A repo's NODE_OPTIONS are for its own Node, not Orca's.
+NODE_OPTIONS="--require x" run
+check "keeps the repo's NODE_OPTIONS out of Orca's Node" 'grep -qx -- "none --require x" "$ARGS.node"'
 
 echo
 echo "$pass passed, $fail failed"
