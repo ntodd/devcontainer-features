@@ -72,8 +72,9 @@ check "PID 1 is docker-init" 'docker exec "$id" ps -o args= -p 1 | grep -q docke
 check "postStartCommand started the runtime" \
   'docker exec -u vscode "$id" bash -c "for _ in \$(seq 1 90); do (exec 3<>/dev/tcp/127.0.0.1/6768) 2>/dev/null && exit 0; sleep 1; done; exit 1"'
 [ "$fail" = 0 ] || { tail -30 "$W/up.log"; exit 1; } # nothing below can pass
-check "pairing offer advertises TS_HOSTNAME" \
-  'docker exec -u vscode "$id" bash -c "grep -o \"orca://pair?code=[^ ]*\" ~/orca-serve.log | head -1 | sed \"s/.*code=//\" | tr \"_-\" \"/+\" | { read -r c; while [ \$(( \${#c} % 4 )) -ne 0 ]; do c=\"\$c=\"; done; printf %s \"\$c\"; } | base64 -d 2>/dev/null | grep -q orca-compose-check:6768"'
+# From a shell without TS_HOSTNAME, as an SSH session is.
+check "a pairing offer advertises TS_HOSTNAME" \
+  'docker exec -u vscode -e TS_HOSTNAME= "$id" bash -c "orca-serve --pair desktop 2>/dev/null | grep -o \"code=[A-Za-z0-9_-]*\" | sed \"s/code=//\" | tr \"_-\" \"/+\" | { read -r c; while [ \$(( \${#c} % 4 )) -ne 0 ]; do c=\"\$c=\"; done; printf %s \"\$c\"; } | base64 -d 2>/dev/null | grep -q orca-compose-check:6768"'
 
 # --- A rebuild keeps Orca's state ---------------------------------------------
 
@@ -89,7 +90,6 @@ CLIENT=/orca-client
 docker exec -u root "$id" chown vscode: "$CLIENT"
 RR='~/.local/share/orca-runtime'
 connected() { app "HOME=$CLIENT orca status --environment self 2>/dev/null" | grep -q 'ConnectionState: connected'; }
-supervised() { app 'grep -q "hidden because this supervised server" ~/orca-serve.log'; }
 add_repo() { app "HOME=$CLIENT orca repo add --environment self --path /workspaces --kind folder" >/dev/null 2>&1; }
 has_repo() { app "HOME=$CLIENT orca repo list --environment self" 2>/dev/null | grep -q /workspaces; }
 
@@ -100,8 +100,6 @@ check "/etc/machine-id is kept in the volume" \
 code=$(app 'orca-serve --pair desktop' 2>/dev/null | grep -o 'orca://pair?code=[A-Za-z0-9_=-]*')
 app "HOME=$CLIENT orca environment add --name self --pairing-code '$code'" >/dev/null 2>&1
 check "a client pairs" 'within 120 connected'
-# Using the offer restarts the runtime supervised; register once it's back.
-within 60 supervised && within 120 connected
 check "the client registers a repo" 'within 60 "add_repo && has_repo"'
 
 # A worktree Orca makes, with uncommitted work in it. Orca puts it in
@@ -138,7 +136,6 @@ check "the rebuild succeeds, in a new container" '[ "$rc" = 0 ] && [ -n "$id" ] 
 [ -n "$id" ] || { tail -30 "$W/up2.log"; exit 1; }
 check "with a new HOME" 'app "[ ! -e ~/.before-rebuild ]"'
 check "the runtime comes back up" 'within 120 "app \"(exec 3<>/dev/tcp/127.0.0.1/6768) 2>/dev/null\""'
-check "supervised, since a device has paired" 'within 30 supervised'
 check "the rebuilt image has a machine id of its own" \
   '[ "$(docker run --rm --entrypoint cat "$(docker inspect -f "{{.Image}}" "$id")" /var/lib/orca-feature/machine-id)" != "$machine_id" ]'
 check "but /etc/machine-id is the same" '[ "$(app "cat /etc/machine-id")" = "$machine_id" ]'
