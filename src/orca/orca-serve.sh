@@ -15,7 +15,6 @@
 # restart rather than an image rebuild. It and the rest of Orca's state live in
 # the feature's volume (see place_state), so a rebuild keeps them.
 #
-# --no-sandbox: the Electron chrome-sandbox helper is not setuid here.
 # --supervise: restarts the server with growing delays if it dies. After 6
 #   failures in 15 minutes it exits 0 and refuses supervised runs until a new
 #   build is installed or --force is passed; a dead runtime whose log ends that
@@ -246,6 +245,27 @@ log_offer() {
   [ -n "$offer" ] && offer_payload "$offer" | grep -q '^{.*}$' && printf '%s' "$offer"
 }
 
+# The runtime exited while booting. Its last words say why, but not all of
+# them: in pairing mode the log can hold a live offer, as a URL or a QR code.
+server_died() {
+  echo "orca-serve: the runtime exited before it was serving; see $LOG" >&2
+  grep -Ev 'orca://|code=|█|▀|▄|^[[:space:]]*$' "$LOG" 2>/dev/null | tail -n 5 | cut -c1-300 >&2
+}
+
+# Waits for the runtime started as process $1 to serve, for up to $2 seconds.
+# One that isn't up by then is left alone: it may only be slow.
+wait_for_server() {
+  local deadline=$(( $(date +%s) + $2 ))
+  while ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; do
+    kill -0 "$1" 2>/dev/null || { server_died; return 1; }
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "orca-serve: the runtime isn't serving on :$PORT after ${2}s; see $LOG" >&2
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
 # Whether a device has connected: orcad keeps every offer in orca-devices.json,
 # with lastSeenAt 0 until it's used. Read as flat objects, so formatting
 # doesn't matter.
@@ -415,7 +435,7 @@ RUNTIME=$(readlink -f "$RUNTIME_ROOT/current")
 # starts until --force. That record is in the profile too, so it can be about a
 # previous container's runtime, which held a lock this one didn't have. Nothing
 # is running now, so this is a fresh start, and --force lets it try.
-SERVE_ARGS=(--no-sandbox --port "$PORT" --pairing-address "$PAIRING_ADDRESS")
+SERVE_ARGS=(--port "$PORT" --pairing-address "$PAIRING_ADDRESS")
 if [ -n "${ORCA_MOBILE_PAIRING:-}" ]; then
   SERVE_ARGS+=(--mobile-pairing)
   mode=pairing
@@ -433,9 +453,11 @@ fi
 # 3>&-: under --pair, fd 3 is the caller's stdout, and a runtime holding it
 # open would keep the caller waiting for the end of the offer. 9>&-: the lock.
 setsid env -u DISPLAY "$RUNTIME/AppRun" serve "${SERVE_ARGS[@]}" >"$LOG" 2>&1 </dev/null 3>&- 9>&- &
+server=$!
 
 echo "orca runtime $(basename "$RUNTIME") starting on :$PORT ($mode)"
 if [ -z "$pair" ]; then
+  wait_for_server "$server" "${ORCA_SERVE_WAIT:-90}" || exit 1
   if [ "$mode" = pairing ]; then
     echo "pairing offer will appear in $LOG; it's a bearer secret. Pair, then run orca-serve --restart"
   fi
@@ -447,6 +469,7 @@ deadline=$(( $(date +%s) + ${ORCA_PAIRING_WAIT:-120} ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
   offer=$(log_offer)
   [ -n "$offer" ] && break
+  kill -0 "$server" 2>/dev/null || { server_died; exit 1; }
   sleep 0.5
 done
 # Not the log's tail: in pairing mode it can hold the offer's QR code.

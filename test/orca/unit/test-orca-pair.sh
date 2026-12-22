@@ -39,6 +39,7 @@ case "\$*" in
   *--supervise*) echo "Pairing URL: hidden because this supervised server is not writing to a terminal." ;;
   *)
     # A QR code, say: the offer in a form that isn't its URL.
+    [ -n "\${FAKE_EXIT:-}" ] && { echo "Pairing URL: hidden code=LEAK"; echo "boot failed"; exit 1; }
     [ -n "\${FAKE_SILENT:-}" ] && { echo "QRSECRET"; exec sleep 60; }
     sleep "\${FAKE_DELAY:-0}"
     id="dev-\$\$"
@@ -53,7 +54,9 @@ case "\$*" in
     fi
     ;;
 esac
-sleep 60
+exec python3 -c "import socket,sys,time
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)" "$ORCA_SERVE_PORT" "$ORCA_RUNTIME_ROOT/"
 EOF
 chmod +x "$ORCA_RUNTIME_ROOT/1.0.0/AppRun"
 ln -sfn "$ORCA_RUNTIME_ROOT/1.0.0" "$ORCA_RUNTIME_ROOT/current"
@@ -153,6 +156,14 @@ check "no offer: fails" '[ "$(rc)" != 0 ]'
 check "no offer: nothing on stdout" '[ ! -s "$W/out" ]'
 check "no offer: says why" 'grep -q "no pairing offer" "$W/err"'
 check "no offer: doesn't repeat the log, which can hold the offer" '! grep -q QRSECRET "$W/err"'
+stop_all
+
+# 5b. A runtime that dies instead of making one fails straight away.
+paired
+SECONDS=0
+FAKE_EXIT=1 pair desktop
+check "runtime exits: fails without waiting it out" '[ "$(rc)" != 0 ] && [ "$SECONDS" -lt 8 ]'
+check "runtime exits: says why, and nothing of an offer" 'grep -q "boot failed" "$W/err" && ! grep -q LEAK "$W/err"'
 stop_all
 
 # 6. Unknown kinds are refused before anything restarts.
