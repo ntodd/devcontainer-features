@@ -64,21 +64,22 @@ EOF
 # ~/.config/orca) and its credential key in ~/.orca whatever that is, and makes
 # an E2EE keypair once. `pair` answers from the profile it's told to use.
 cat >"$W/AppRun" <<EOF
-#!/bin/sh
+#!/bin/bash
 cfg=\${ORCA_USER_DATA_PATH:-\$HOME/.config/orca}
 if [ "\$1" = pair ]; then
   echo "\$cfg" >"$W/pair.cfg"
   echo '{"result": {"pairingUrl": "orca://pair?code=abc"}}'
   exit 0
 fi
+runtime=\$(readlink -f "\$0")
 echo "\$*" >>"$ARGS"
 echo "\${ORCA_USER_DATA_PATH:-}" >"$SEEN"
 mkdir -p "\$cfg" "\$HOME/.orca"
 [ -e "\$cfg/orca-e2ee-keypair.json" ] || echo "key-\$\$" >"\$cfg/orca-e2ee-keypair.json"
 [ -e "\$HOME/.orca/orcad-secret-store-x.json" ] || echo "seal-\$\$" >"\$HOME/.orca/orcad-secret-store-x.json"
-exec python3 -c "import socket,sys,time
+exec -a "\${runtime%/bin/*}/node" python3 -c "import socket,sys,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)" "$ORCA_SERVE_PORT" "\$0"
+s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); time.sleep(60)" "$ORCA_SERVE_PORT"
 EOF
 chmod +x "$W/AppRun"
 
@@ -110,10 +111,6 @@ started_with() { [ -s "$ARGS" ] && tail -n 1 "$ARGS" | grep -q -- "$1"; }
 links_to() { [ -L "$1" ] && [ "$(readlink -f "$1")" = "$(readlink -f "$2")" ]; }
 mode() { stat -c %a "$1"; }
 downloads() { grep -c '^download' "$INSTALLS" 2>/dev/null || true; }
-eventually() {
-  for _ in $(seq 1 50); do eval "$1" && return 0; sleep 0.2; done
-  return 1
-}
 
 # 1. A first start with the volume mounted: everything goes in a directory of
 #    the volume only this user can open, and HOME's paths lead there.
@@ -282,16 +279,19 @@ check "disabled: the worktree directory isn't linked" '[ ! -L "$WS" ]'
 fresh
 run
 pkill -f -- "$W/" 2>/dev/null; sleep 0.3
-# Processes whose command line names those paths, as orcad's and Electron's do.
-bash -c 'exec -a "$0" sleep 60' "$PRIV/config/orcad-artifacts/x/orcad" & o1=$!
-bash -c 'exec -a "$0" sleep 60' "$PRIV/runtime/1.0.0/helper" & o2=$!
-bash -c 'exec -a "$0" sleep 60' "$PRIV/config/.orca-remote/orcad-0.1.0/orcad.js" & o3=$!
+# A server that's running but never listens is replaced, whichever it is: the
+# install's, or one a client updated, which runs from the profile.
+fresh; run
+pkill -9 -f -- "$PRIV/"; sleep 0.3
+mkdir -p "$PRIV/config/.orca-remote/orcad-1.0.1" "$PRIV/runtime/1.0.0/orcad"
+echo 'import time; time.sleep(120)' | tee "$PRIV/config/.orca-remote/orcad-1.0.1/orcad.js" >"$PRIV/runtime/1.0.0/orcad/orcad-server.js"
+bash -c 'exec -a "$0" python3 "$1"' "$PRIV/runtime/1.0.0/node" "$PRIV/runtime/1.0.0/orcad/orcad-server.js" & o1=$!
+bash -c 'exec -a "$0" python3 "$1"' "$PRIV/config/.orca-remote/node" "$PRIV/config/.orca-remote/orcad-1.0.1/orcad.js" & o2=$!
 sleep 0.3
-run
-check "orphans: a server updated from a client is killed" 'eventually "! kill -0 $o3 2>/dev/null"'
-check "orphans: the profile's orcad is killed" 'eventually "! kill -0 $o1 2>/dev/null"'
-check "orphans: the runtime's processes are killed" 'eventually "! kill -0 $o2 2>/dev/null"'
-wait $o1 $o2 $o3 2>/dev/null
+rm -f "$ARGS"; ORCA_BOOT_WAIT=1 run
+check "a stuck server is replaced" '[ "$(rc)" = 0 ] && ! kill -0 $o1 2>/dev/null && [ -s "$ARGS" ]'
+check "a stuck server a client updated is too" '! kill -0 $o2 2>/dev/null'
+wait $o1 $o2 2>/dev/null
 
 pkill -f -- "$W/" 2>/dev/null
 
@@ -302,6 +302,23 @@ server=$(pgrep -f -- "$PRIV/runtime/" | head -1)
 env -u ORCA_STATE_VOLUME -u ORCA_SERVE_PORT bash "$W/bin/orca-serve.sh" --pair desktop >"$W/out" 2>&1
 check "found from a shell without ORCA_STATE_VOLUME" \
   'grep -q "orca://pair" "$W/out" && [ -n "$server" ] && kill -0 "$server" && [ "$(wc -l <"$ARGS")" = 1 ]'
+
+# State in HOME moves into the volume, but not from under terminals that are
+# still running: the server that takes them over looks for them where they are.
+fresh
+FAKE_MOUNT=none run
+RT="$HOME/.local/share/orca-runtime"
+echo 'import time; time.sleep(120)' >"$W/sleep.py"
+bash -c 'exec -a "$0" python3 "$1"' "$RT/1.0.0/orcad/bin/orca-terminal-host" "$W/sleep.py" & host=$!
+sleep 0.3
+pkill -9 -f -- "$RT/1.0.0/node"; sleep 0.3
+rm -f "$ARGS"; run
+check "terminals running: the state stays where they have it" \
+  '[ "$(rc)" = 0 ] && kill -0 $host && [ ! -L "$HOME/.config/orca" ] && [ ! -e "$PRIV/config" ] && [ -s "$ARGS" ]'
+kill -9 $host; wait $host 2>/dev/null
+pkill -9 -f -- "$RT"; sleep 0.3
+rm -f "$ARGS"; run
+check "and moves at the next start without any" '[ "$(rc)" = 0 ] && links_to "$HOME/.config/orca" "$PRIV/config"'
 
 echo
 echo "$pass passed, $fail failed"

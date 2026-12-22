@@ -154,6 +154,10 @@ check "uses the version option" '[ "$(current)" = 2.3.0 ]'
 ORCA_VERSION=2.2.0 ORCA_ALLOW_DOWNGRADE=1 bash "$W/feat/orca-install.sh" >"$W/out" 2>&1
 check "ORCA_VERSION overrides the option" '[ "$(current)" = 2.2.0 ]'
 
+# In a terminal of Orca's, ORCA_VERSION is Orca's own build, not a release.
+ORCA_VERSION=0.1.0+913a6411c676 run
+check "ignores the ORCA_VERSION Orca sets in its terminals" '[ "$(rc)" = 0 ] && ! grep -q "0.1.0" "$W/out"'
+
 # 16. "latest" tracks the latest release, and the port option decides whether
 # the runtime is serving: here it is, so the update is only staged.
 make_release 2.5.0 && set_latest 2.5.0

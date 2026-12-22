@@ -78,10 +78,28 @@ nothing reads it.
 
 ## Restarting
 
-`orca-serve --restart` stops the runtime (TERM, then KILL after 15 s) and starts
-it again, taking any staged update. It kills running agents. Use it rather than
-`pkill -f <path>` over ssh: that pattern is on the ssh shell's own command line,
-so it kills your session too.
+`orca-serve --restart` replaces the server, taking any staged update. Terminals
+and the agents in them keep running, in a process of their own that the new
+server takes over, including when the restart moves to a newer Orca. The version
+they were started from stays installed until they end. It works from one of
+those terminals as well.
+
+A **structured chat** isn't a terminal: the server runs it, so a restart
+interrupts it. Orca resumes it afterwards, or offers to, depending on
+**Settings → Chat UI → Behavior** in the desktop app.
+
+`orca-serve --restart --all` stops the terminals too, for a runtime that's stuck.
+So does rebuilding or restarting the container. If the server has died and the
+terminals haven't, `orca-serve` starts a new one for them.
+
+A restart keeps the port, the pairing address and the `ORCA_VERSION` Orca was
+last started with, so it does the same thing from an SSH session as from the
+container. Set `ORCA_SERVE_PORT`, `ORCA_PAIRING_ADDRESS` or `ORCA_VERSION` on the
+command to change one. If whatever has the port isn't a server it recognizes,
+`--restart` fails and stops nothing.
+
+Use these rather than `pkill -f <path>` over ssh: that pattern is on the ssh
+shell's own command line, so it kills your session too.
 
 ## State and rebuilds
 
