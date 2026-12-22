@@ -5,9 +5,12 @@ feature's `postStartCommand`):
 
 1. Installs or updates Orca in `~/.local/share/orca-runtime/<version>` (in the
    feature's volume, see State and rebuilds), verified against the release's
-   sha512, with `current` pointing at the active one. It tracks the latest
+   sha256, with `current` pointing at the active one. It tracks the latest
    release, which is what the desktop app auto-updates to, so a new Orca
-   release takes a restart rather than an image rebuild.
+   release takes a restart rather than an image rebuild. This is Orca's
+   server build (x64 and arm64), which has its own Node and no desktop app:
+   about 180 MB, and no X or GTK libraries in the image. Releases have one
+   since 1.4.256, so that's the oldest version you can pin.
 2. Starts `orca serve`, in pairing mode or supervised (see Pairing).
 
 Updates only take effect while nothing is serving. One found while the runtime
@@ -16,20 +19,22 @@ call are always the same build. If GitHub can't be reached, or a download fails
 its checksum, the installed version keeps serving. Downgrades are refused unless
 `ORCA_ALLOW_DOWNGRADE=1`, because newer builds migrate profile state that older
 ones can't read. The two newest versions are kept: current plus one to roll back
-to, at about 800 MB each.
+to.
+
+A paired desktop can also update the server itself, on x64 with Orca 1.4.311 or
+later. That build runs from `.orca-remote` in Orca's profile, and Orca starts
+whichever is newer, that one or `current`. So a pinned version holds what the
+feature installs, but not what a client updates to. The CLI on PATH is
+`current`'s until the next restart installs the release the client moved to.
 
 The feature also:
 
 - sets `init: true`. **This is required, not optional.** orcad's instance lock
   treats an unreaped zombie orcad as still alive, so without an init the runtime
   can never restart after orcad dies, and `--supervise` gives up after six tries.
-- installs the shared libraries and Xvfb Orca needs on slim Debian and Ubuntu
-  images, choosing the `t64` package names where they apply
 - puts `orca` and `orca-ide` on PATH for agents
 - installs the `orca-cli` and `orchestration` Orca skills for Claude Code and
-  Codex whenever the active version changes. This uses `npx`, so the container
-  needs Node (for example the `node` feature); without it the step is skipped and
-  retried on the next start.
+  Codex whenever the active version changes
 
 ## Pairing
 
@@ -116,10 +121,10 @@ Rebuilding keeps the volume; removing the environment (`docker compose down
 -v`, or destroying it in Foreman) removes it.
 
 **Machine ID.** Orca seals the credentials it saves (integration API keys and
-tokens) with a key mixed with `/etc/machine-id`. The feature's packages
-generate that id in its image layer, so it would change whenever the layer is
-rebuilt (a new feature version, a pruned build cache), and saved credentials
-would no longer open. The feature keeps the id at
+tokens) with a key mixed with `/etc/machine-id`. An image may not have one, and
+one that a package generated changes whenever its layer is rebuilt, after which
+saved credentials would no longer open. The feature makes an id if there's
+none, and keeps it at
 `/var/lib/orca-feature/machine-id` instead, with `/etc/machine-id` a link to
 it: a new volume starts with the image's copy and keeps it from then on.
 
@@ -138,6 +143,11 @@ stale: it kills orphaned runtime processes, removes the `Singleton*` files,
 `orcad.lock` and `o-*.sock`, and starts the supervised runtime with `--force`,
 so the supervisor's give-up record (6 failures in 15 minutes) from the old
 container doesn't stop the new one.
+
+**Coming from 1.3 or earlier.** Those versions ran Orca's desktop AppImage. The
+first start on 1.4 replaces it with the server build and deletes the AppImage
+versions, with the orcad they put in the profile. Pairings, repos, worktrees and
+saved credentials stay.
 
 ## Runtime overrides
 
@@ -162,6 +172,10 @@ short MagicDNS names, set `pairingAddress` to the `<slug>.<tailnet>.ts.net` FQDN
 
 ## Known limits
 
+- **No browser panes, dictation or web client.** Those are in the desktop app.
+  Agents can use a browser the image has, for example Playwright's. The
+  libraries earlier versions of this feature installed are gone, so install a
+  browser's own with `playwright install --with-deps`.
 - **No phone push notifications from a headless runtime** (stablyai/orca#24932).
   In-app status and desktop notifications work.
 - **Debian and Ubuntu images only** (apt).

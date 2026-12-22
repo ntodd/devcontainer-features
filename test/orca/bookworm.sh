@@ -1,11 +1,22 @@
 #!/bin/bash
-set -e
+# The orca feature on a slim image, as root, which has nothing the
+# devcontainers base images add: Orca's server build needs none of it.
+set +e
 source dev-container-features-test-lib
 
-# Debian's package script calls adduser on the existing account. An
-# out-of-range service UID makes this fail even when the name exists.
-check "Bookworm accepts the messagebus account" adduser --system --quiet --group --home /nonexistent --no-create-home messagebus
-for user in messagebus systemd-network; do
-  check "$user leaves the high system IDs free" test "$(id -u "$user")" -le 899
-done
+up() {
+  for _ in $(seq 1 90); do
+    (exec 3<>"/dev/tcp/127.0.0.1/6768") 2>/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+(exec 3<>"/dev/tcp/127.0.0.1/6768") 2>/dev/null || orca-serve
+check "serves on a slim image" up
+check "without Node or an X server in it" bash -c "! command -v node && ! command -v Xvfb"
+check "the image got a machine id, kept in the state volume" bash -c \
+  '[ "$(readlink /etc/machine-id)" = /var/lib/orca-feature/machine-id ] && grep -Eqx "[0-9a-f]{32}" /etc/machine-id'
+check "the Orca skills are installed" bash -c "[ -n \"\$(cat ~/.local/state/orca-feature/skills-version)\" ]"
+
 reportResults

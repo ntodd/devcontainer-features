@@ -3,7 +3,7 @@
     "image": "mcr.microsoft.com/devcontainers/base:debian",
     "features": {
       "orca": {
-        "version": "1.4.229",
+        "version": "1.4.300",
         "port": "6800",
         "pairingAddress": "orca-test.example"
       }

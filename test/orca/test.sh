@@ -25,22 +25,17 @@ up() {
 check "init is PID 1" bash -c "ps -o args= -p 1 | grep -q docker-init"
 check "orca-serve is on PATH" bash -c '[ "$(command -v orca-serve)" = /usr/local/bin/orca-serve ]'
 check "options file is installed" grep -q "^ORCA_DEFAULT_PORT='6768'$" /usr/local/share/orca-feature/options
-check "Xvfb is installed" bash -c "command -v Xvfb"
+check "no X or GTK packages were added" bash -c "! command -v Xvfb && ! dpkg -l | grep -Eq '^ii +(xvfb|libgtk-3-0)'"
 check "the state volume is mounted" mountpoint -q /var/lib/orca-feature
 check "/etc/machine-id is kept in the state volume" bash -c \
   '[ "$(readlink /etc/machine-id)" = /var/lib/orca-feature/machine-id ] && grep -Eqx "[0-9a-f]{32}" /etc/machine-id'
 
-# These base images may already provide one or both service accounts.
-for user in messagebus systemd-network; do
-  check "$user has a system UID" bash -c \
-    "uid=\$(id -u $user) && [ \"\$uid\" -lt 1000 ]"
-done
 check "the remote user owns the workspace" bash -c '[ "$(id -u vscode)" = "$(stat -c %u .)" ]'
 
 # postStartCommand started the runtime (the harness runs lifecycle commands).
 up 90 || orca-serve
 check "runtime is serving" up
-check "latest release is installed" bash -c "[ -x '$RR/current/AppRun' ]"
+check "latest release is installed" bash -c "[ -x '$RR/current/bin/orca-ide' ]"
 check "orca CLI on PATH runs the installed version" bash -c \
   '[ "$(orca --version 2>/dev/null | head -1)" = "$(basename "$(readlink '"$RR"'/current)")" ]'
 check "fresh profile starts in pairing mode" grep -q '^Pairing URL: orca://pair' "$LOG"

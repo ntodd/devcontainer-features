@@ -52,10 +52,10 @@ export PATH="$W/stub:$PATH"
 cat >"$W/bin/orca-install.sh" <<EOF
 #!/bin/sh
 root=\${ORCA_RUNTIME_ROOT:-\$HOME/.local/share/orca-runtime}
-if [ ! -x "\$root/current/AppRun" ]; then
+if [ ! -x "\$root/current/bin/orca-ide" ]; then
   echo "download \$root" >>"$INSTALLS"
-  mkdir -p "\$root/1.0.0"
-  cp "$W/AppRun" "\$root/1.0.0/AppRun"
+  mkdir -p "\$root/1.0.0/bin"
+  cp "$W/AppRun" "\$root/1.0.0/bin/orca-ide"
   ln -sfn 1.0.0 "\$root/current"
 else
   echo "current \$root" >>"$INSTALLS"
@@ -131,7 +131,7 @@ check "volume: private directory, owned and 0700" '[ -O "$PRIV" ] && [ "$(mode "
 check "volume: the profile is there, and Orca is told so" \
   '[ -s "$PRIV/config/orca-e2ee-keypair.json" ] && [ "$(cat "$SEEN")" = "$PRIV/config" ]'
 check "volume: the credential directory is there" '[ -s "$PRIV/data/orcad-secret-store-x.json" ]'
-check "volume: the runtime is installed there" '[ -x "$PRIV/runtime/current/AppRun" ]'
+check "volume: the runtime is installed there" '[ -x "$PRIV/runtime/current/bin/orca-ide" ]'
 check "volume: HOME's paths link to it" \
   'links_to "$HOME/.config/orca" "$PRIV/config" && links_to "$HOME/.orca" "$PRIV/data" && links_to "$HOME/.local/share/orca-runtime" "$PRIV/runtime"'
 check "volume: a fresh profile pairs" '! started_with --supervise'
@@ -172,20 +172,20 @@ check "pair: once used, the runtime goes back to supervised" 'eventually "starte
 #    credentials and runtime move into the new volume once, and only the
 #    volume's copy is left.
 fresh
-mkdir -p "$HOME/.config/orca" "$HOME/.orca" "$HOME/.local/share/orca-runtime/1.0.0"
+mkdir -p "$HOME/.config/orca" "$HOME/.orca" "$HOME/.local/share/orca-runtime/1.0.0/bin"
 chmod 700 "$HOME/.config/orca" "$HOME/.orca"
 echo old-key >"$HOME/.config/orca/orca-e2ee-keypair.json"
 echo '[{"deviceId": "old", "lastSeenAt": 1792611797280}]' >"$HOME/.config/orca/orca-devices.json"
 echo old-seal >"$HOME/.orca/orcad-secret-store-x.json"
 mkdir -p "$WS/repo/task" "$HOME/orca/other"
 echo old-wip >"$WS/repo/task/file"
-cp "$W/AppRun" "$HOME/.local/share/orca-runtime/1.0.0/AppRun"
+cp "$W/AppRun" "$HOME/.local/share/orca-runtime/1.0.0/bin/orca-ide"
 ln -s 1.0.0 "$HOME/.local/share/orca-runtime/current"
 run
 check "move: starts supervised with the moved profile" '[ "$(rc)" = 0 ] && started_with --supervise'
 check "move: the profile is in the volume" '[ "$(cat "$PRIV/config/orca-e2ee-keypair.json")" = old-key ]'
 check "move: the credentials are in the volume" '[ "$(cat "$PRIV/data/orcad-secret-store-x.json")" = old-seal ]'
-check "move: the runtime is in the volume, not downloaded" '[ -x "$PRIV/runtime/1.0.0/AppRun" ] && [ "$(downloads)" = 0 ]'
+check "move: the runtime is in the volume, not downloaded" '[ -x "$PRIV/runtime/1.0.0/bin/orca-ide" ] && [ "$(downloads)" = 0 ]'
 check "move: HOME keeps links, not copies" \
   'links_to "$HOME/.config/orca" "$PRIV/config" && links_to "$HOME/.orca" "$PRIV/data" && links_to "$HOME/.local/share/orca-runtime" "$PRIV/runtime"'
 check "move: nothing left half-moved" '! ls -d "$HOME"/.config/orca.* "$HOME"/.orca.* "$PRIV"/*.partial >/dev/null 2>&1'
@@ -234,7 +234,7 @@ fresh
 FAKE_MOUNT=none run
 check "no volume: starts" '[ "$(rc)" = 0 ] && [ -s "$ARGS" ]'
 check "no volume: state is in HOME, as directories" \
-  '[ -d "$HOME/.config/orca" ] && [ ! -L "$HOME/.config/orca" ] && [ ! -L "$HOME/.orca" ] && [ -x "$HOME/.local/share/orca-runtime/current/AppRun" ]'
+  '[ -d "$HOME/.config/orca" ] && [ ! -L "$HOME/.config/orca" ] && [ ! -L "$HOME/.orca" ] && [ -x "$HOME/.local/share/orca-runtime/current/bin/orca-ide" ]'
 check "no volume: Orca isn't pointed anywhere else" '[ -z "$(cat "$SEEN")" ]'
 check "no volume: the worktree directory isn't linked" '[ ! -L "$WS" ]'
 check "no volume: one line about it" '[ "$(grep -c "rebuild" "$W/out")" = 1 ]'
@@ -277,7 +277,7 @@ check "loose private dir: back to 0700" '[ "$(mode "$PRIV")" = 700 ] && links_to
 #    goes in the volume.
 fresh
 ORCA_RUNTIME_ROOT="$W/own-root" run
-check "own runtime root: kept" '[ -x "$W/own-root/current/AppRun" ] && [ ! -e "$PRIV/runtime" ]'
+check "own runtime root: kept" '[ -x "$W/own-root/current/bin/orca-ide" ] && [ ! -e "$PRIV/runtime" ]'
 check "own runtime root: profile still in the volume" '[ "$(cat "$SEEN")" = "$PRIV/config" ]'
 rm -rf "$W/own-root"
 
@@ -296,11 +296,13 @@ pkill -f -- "$W/" 2>/dev/null; sleep 0.3
 # Processes whose command line names those paths, as orcad's and Electron's do.
 bash -c 'exec -a "$0" sleep 60' "$PRIV/config/orcad-artifacts/x/orcad" & o1=$!
 bash -c 'exec -a "$0" sleep 60' "$PRIV/runtime/1.0.0/helper" & o2=$!
+bash -c 'exec -a "$0" sleep 60' "$PRIV/config/.orca-remote/orcad-0.1.0/orcad.js" & o3=$!
 sleep 0.3
 run
+check "orphans: a server updated from a client is killed" 'eventually "! kill -0 $o3 2>/dev/null"'
 check "orphans: the profile's orcad is killed" 'eventually "! kill -0 $o1 2>/dev/null"'
 check "orphans: the runtime's processes are killed" 'eventually "! kill -0 $o2 2>/dev/null"'
-wait $o1 $o2 2>/dev/null
+wait $o1 $o2 $o3 2>/dev/null
 
 pkill -f -- "$W/" 2>/dev/null
 echo

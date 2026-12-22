@@ -71,6 +71,7 @@ check "compose service has init" '[ "$(docker inspect -f "{{.HostConfig.Init}}" 
 check "PID 1 is docker-init" 'docker exec "$id" ps -o args= -p 1 | grep -q docker-init'
 check "postStartCommand started the runtime" \
   'docker exec -u vscode "$id" bash -c "for _ in \$(seq 1 90); do (exec 3<>/dev/tcp/127.0.0.1/6768) 2>/dev/null && exit 0; sleep 1; done; exit 1"'
+[ "$fail" = 0 ] || { tail -30 "$W/up.log"; exit 1; } # nothing below can pass
 check "pairing offer advertises TS_HOSTNAME" \
   'docker exec -u vscode "$id" bash -c "grep -o \"orca://pair?code=[^ ]*\" ~/orca-serve.log | head -1 | sed \"s/.*code=//\" | tr \"_-\" \"/+\" | { read -r c; while [ \$(( \${#c} % 4 )) -ne 0 ]; do c=\"\$c=\"; done; printf %s \"\$c\"; } | base64 -d 2>/dev/null | grep -q orca-compose-check:6768"'
 

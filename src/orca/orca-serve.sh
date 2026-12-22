@@ -20,11 +20,8 @@
 #   build is installed or --force is passed; a dead runtime whose log ends that
 #   way is in that state.
 #
-# No dbus-run-session or xvfb-run any more. Up to 1.4.191 the runtime needed
-# both (without a session bus it never printed a pairing URL, orca#9759). Since
-# 1.4.229 it runs on Orca's Node server (orcad) and starts its own Xvfb when
-# DISPLAY is unset; checked bare on 2026-10-17, ready in 7s. Keep the xvfb and
-# Electron packages in the image for whatever still launches Electron.
+# It's Orca's server build, which is orcad on a Node of its own: no Electron,
+# X server or session bus.
 set -uo pipefail
 
 # The feature's options (written by install.sh next to this script) are the
@@ -36,6 +33,13 @@ here=$(dirname "$(readlink -f "$0")")
 export ORCA_SERVE_PORT="${ORCA_SERVE_PORT:-${ORCA_DEFAULT_PORT:-6768}}"
 export ORCA_VERSION="${ORCA_VERSION:-${ORCA_DEFAULT_VERSION:-}}"
 PORT=$ORCA_SERVE_PORT
+
+# Orca runs on a Node of its own, which can't load what a repo's NODE_OPTIONS
+# may ask for. Handed over under the name Orca's own launchers use.
+if [ -n "${NODE_OPTIONS:-}" ]; then
+  export ORCA_NODE_OPTIONS=$NODE_OPTIONS
+  unset NODE_OPTIONS
+fi
 
 # The address clients reach the runtime at, advertised in pairing offers. In a
 # Foreman environment that's its tailnet name, which the overlay sets as
@@ -79,13 +83,18 @@ STATE="$HOME/.local/state/orca-feature"
 WATCHER="$STATE/pairing-watch.pid"
 
 # What a runtime of this environment runs from, wherever its state is or was:
-# the runtime install, and the orcad that serve deploys into the profile with
-# its own Node and detaches (parent PID 1). Orca is given the volume's paths
-# as they are, so its processes name them, not the links in HOME. Matched on
-# paths rather than process names, so nothing else named orca-ide is caught.
+# the runtime install, and two places in the profile: .orca-remote, where an
+# update started from a client puts the server it switches to, and
+# orcad-artifacts, where the AppImage put the orcad it deployed. Orca is given
+# the volume's paths as they are, so its processes name them, not the links in
+# HOME. Matched on paths rather than process names, so nothing else named
+# orca-ide is caught.
 runtime_paths() {
-  printf '%s\n' "$RUNTIME_ROOT/" "$CFG/orcad-artifacts/" "$HOME_RUNTIME/" "$HOME_CFG/orcad-artifacts/"
-  [ -z "$PRIVATE" ] || printf '%s\n' "$PRIVATE/runtime/" "$PRIVATE/config/orcad-artifacts/"
+  local cfg
+  printf '%s\n' "$RUNTIME_ROOT/" "$HOME_RUNTIME/" ${PRIVATE:+"$PRIVATE/runtime/"}
+  for cfg in "$CFG" "$HOME_CFG" ${PRIVATE:+"$PRIVATE/config"}; do
+    printf '%s\n' "$cfg/.orca-remote/" "$cfg/orcad-artifacts/"
+  done
 }
 
 signal_runtime() {
@@ -452,7 +461,7 @@ fi
 
 # 3>&-: under --pair, fd 3 is the caller's stdout, and a runtime holding it
 # open would keep the caller waiting for the end of the offer. 9>&-: the lock.
-setsid env -u DISPLAY "$RUNTIME/AppRun" serve "${SERVE_ARGS[@]}" >"$LOG" 2>&1 </dev/null 3>&- 9>&- &
+setsid "$RUNTIME/bin/orca-ide" serve "${SERVE_ARGS[@]}" >"$LOG" 2>&1 </dev/null 3>&- 9>&- &
 server=$!
 
 echo "orca runtime $(basename "$RUNTIME") starting on :$PORT ($mode)"
